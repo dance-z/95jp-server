@@ -76,6 +76,7 @@ internal static class CeraPackageAvatarTests
         Placement(towns, resources, service, sourceTemplate, choices, totals, job, level, skills);
         DeadlineCommit(towns, resources, sourceTemplate, choices, job, level, skills);
         NonAvatarDeadline(towns, resources);
+        SentinelAbilityChoices(towns, resources, service);
     }
 
     static void Qualification(TownCatalog towns, ItemResources resources, InventoryBoosterService service,
@@ -207,6 +208,62 @@ internal static class CeraPackageAvatarTests
             SqliteConnection.ClearAllPools();
             TestFiles.DeleteDirectory(root, recursive: true);
         }
+    }
+
+    // 固定礼包(Cmd518/商城)与CMD160路径共用同一条客户端规则：无可选属性声明的部位
+    // (武器装扮、部分光环)仍带5B哨兵0或255，不是玩家选择，规范写入0；有属性声明的部位
+    // 不接受0/255替代显式选择，其他值仍拒绝。客户端抓包10408947/10401376/10406113实证。
+    static void SentinelAbilityChoices(TownCatalog towns, ItemResources resources, InventoryBoosterService service)
+    {
+        const int noChoicePack = 10408947;
+        var definition = resources.Boosters.Get(noChoicePack);
+        var sourceTemplate = resources.Items.Get(noChoicePack);
+        var ids = definition.PackageRewards.Select(row => row.ItemId).Distinct().ToArray();
+        byte job = EligibleJob(sourceTemplate);
+        byte level = Math.Max((byte)1, sourceTemplate.MinimumLevel);
+        var skills = sourceTemplate.RequiredSkill == 0 ? Array.Empty<CharacterSkill>() :
+            [new CharacterSkill(sourceTemplate.RequiredSkill, 1)];
+        Character NewRole(ItemTemplate template, byte roleJob, byte roleLevel, CharacterSkill[] roleSkills) =>
+            new(1, 0, "CeraSentinel", 0, towns.Room, towns.InitialReturn)
+            {
+                Job = roleJob, Level = roleLevel, Skills = roleSkills,
+                Inventory = new([new(10_000, SourceSlot, InventoryRewardGrantService.Create(template, shopExpiration: true))])
+            };
+        CeraPackageChoice[] Choices(int[] avatarIds, byte option) => avatarIds.Select(id => new CeraPackageChoice(id, option)).ToArray();
+        That(ids.All(id => !resources.AvatarPackages.GetAvatar(id).RequiresAbilityChoice),
+            "10408947的装扮均无可选属性声明");
+        var opened = service.OpenCeraPackage(NewRole(sourceTemplate, job, level, skills), new(65, Choices(ids, 255)), out _);
+        That(opened.Accepted && opened.Plan!.After.Items.Where(item => item.Position.List == InventoryListType.Avatar)
+                .All(item => item.Core.Durability == 0) && opened.Plan.After.Items.Count(item => item.Position.List == InventoryListType.Avatar) == ids.Length,
+            "无可选属性声明的部位接受客户端哨兵255，规范写入Durability=0");
+        That(service.OpenCeraPackage(NewRole(sourceTemplate, job, level, skills), new(65, Choices(ids, 0)), out _).Accepted,
+            "无可选属性声明的部位接受0");
+        foreach (int invalid in new[] { 1, 2, 128 })
+        {
+            var rejected = service.OpenCeraPackage(NewRole(sourceTemplate, job, level, skills), new(65, Choices(ids, (byte)invalid)), out _);
+            That(!rejected.Accepted && rejected.RejectReason == "cera_package_avatar_ability_invalid",
+                "无可选属性声明的部位拒绝其他数值 " + invalid);
+        }
+        const int mixedPack = 10401376;
+        var mixed = resources.Boosters.Get(mixedPack);
+        var mixedIds = mixed.PackageRewards.Select(row => row.ItemId).Distinct().ToArray();
+        var mixedTemplate = resources.Items.Get(mixedPack);
+        byte mixedJob = EligibleJob(mixedTemplate);
+        byte mixedLevel = Math.Max((byte)1, mixedTemplate.MinimumLevel);
+        var mixedSkills = mixedTemplate.RequiredSkill == 0 ? Array.Empty<CharacterSkill>() : [new(mixedTemplate.RequiredSkill, 1)];
+        var mixedOptions = mixedIds.Select(id => resources.AvatarPackages.GetAvatar(id) is { RequiresAbilityChoice: true } avatar
+            ? avatar.Abilities.Min() : (byte)255).ToArray();
+        var mixedResult = service.OpenCeraPackage(NewRole(mixedTemplate, mixedJob, mixedLevel, mixedSkills),
+            new(65, mixedIds.Select((id, index) => new CeraPackageChoice(id, mixedOptions[index])).ToArray()), out _);
+        int [] expectedId = [403600067];
+        That(mixedResult.Accepted && mixedResult.Plan!.After.Items.Any(item => expectedId.Contains(item.Core.ItemId) && item.Core.Durability == 0) &&
+            mixedResult.Plan.After.Items.Where(item => item.Position.List == InventoryListType.Avatar && item.Core.ItemId != 403600067)
+                .All(item => item.Core.Durability == mixedOptions[Array.IndexOf(mixedIds, item.Core.ItemId)]),
+            "10401376混合包：无可选属性的武器装扮接受255并写0，其余按玩家显式选择写入Durability");
+        var explicitMixed = mixedIds.Select((id, index) => new CeraPackageChoice(id,
+            resources.AvatarPackages.GetAvatar(id) is { RequiresAbilityChoice: true } avatar2 && avatar2.Abilities.Contains(0) ? (byte)0 : (byte)255)).ToArray();
+        var explicitResult = service.OpenCeraPackage(NewRole(mixedTemplate, mixedJob, mixedLevel, mixedSkills), new(65, explicitMixed), out _);
+        That(explicitResult.Accepted, "10401376混合包：显式选择全0、武器255同时接受");
     }
 
     static void NonAvatarDeadline(TownCatalog towns, ItemResources resources)

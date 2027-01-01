@@ -490,6 +490,10 @@ internal sealed partial class QuestCompletionPlan
             if (scaledExperience > int.MaxValue) throw new InvalidDataException("批量任务经验超出本版范围");
             experience = experience with { Amount = (uint)scaledExperience,
                 GrowthContractExperience = checked(experience.GrowthContractExperience * multiplier), Bonuses = experience.Bonuses?.Scale(multiplier) };
+            // 迁移/旧库角色可能整行缺少两树成长账本（Learning 未初始化）：任务经验无法安全计入等级与SP，
+            // 按缺省0经验完成，不伪造技能树或点数；物品、金币等其余奖励照常发放。
+            if (!expected.Learning.Initialized && experience.Amount != 0)
+                experience = experience with { Amount = 0, GrowthContractExperience = 0, Bonuses = null };
             for (int at = 0; at < requested.Count; at++) requested[at] = requested[at] with { Count = checked(requested[at].Count*multiplier) };
             int goldBase = 0, goldMultiple = quest.DeclaredGoldMultiple ?? 100;
             uint gold = 0;
@@ -566,7 +570,8 @@ internal sealed partial class QuestCompletionPlan
             CharacterGrowthPlan? growth = null;
             if (experience.Amount != 0)
             {
-                if (expected.DungeonState is null) throw new InvalidDataException("任务经验缺少现有成长附属状态");
+                // 旧库与迁移角色可能整行缺少成长附属owner；任务经验只依赖角色成长快照，
+                // 这里按缺省0熟练度继续规划，不据此拒绝。熟练度仍只在有附属owner时写入（见 Create）。
                 var result = CharacterGrowthPlan.AddExperience(expected, experience.Amount, growthCatalog);
                 if (!result.Success || result.Plan is null) throw new InvalidDataException("任务成长被拒绝: " + result.Failure);
                 growth = result.Plan;
@@ -607,6 +612,9 @@ internal sealed partial class QuestCompletionPlan
             var normal = Create(growth, rewardLearning);
             if ((stageGraph is null) != (stageState is null)) throw new InvalidDataException("阶段图与持久状态必须同时提供");
             if (stageGraph is null) return new(QuestCompletionOutcome.Accepted, normal, "通用领奖计划已冻结");
+            // 缺两树成长账本时阶段正额同样无法入账：保留全部延期资格，本次只提交普通奖励，不标记已消费。
+            if (!expected.Learning.Initialized)
+                return new(QuestCompletionOutcome.Accepted, normal, "缺成长账本，阶段领奖保留");
             var stage = QuestStagePolicy.Prepare(expected, normal.ProjectedCharacter, quest, active.AcceptanceId,
                 quests, stageGraph, growthCatalog.CumulativeExperience, stageState!);
             // 已有足够经验同样消费一次目标资格；多个来源按固定来源顺序只落一笔0额claim。
@@ -621,7 +629,7 @@ internal sealed partial class QuestCompletionPlan
             }
             if (stage.BonusExperience != 0)
             {
-                if (expected.DungeonState is null) throw new InvalidDataException("任务经验缺少现有成长附属状态");
+                // 阶段正额沿用同一兼容前提：缺成长附属owner时按缺省0熟练度继续，不拒绝阶段经验。
                 if ((ulong)experience.Amount + stage.BonusExperience > int.MaxValue)
                     throw new InvalidDataException("普通及阶段总经验超过本版显示范围");
                 var result = CharacterGrowthPlan.AddExperience(expected, checked(experience.Amount + stage.BonusExperience), growthCatalog);

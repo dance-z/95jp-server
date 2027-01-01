@@ -37,6 +37,36 @@ internal static class InventoryExpansionTests
         That(InventoryExpansionDefinition.Parse(raw with { Stackable = raw.Stackable with
             { DeclaredActionUsablePlaces = ["[dungeon]", "[unknown]"] } }, Template) is not null,
             "地点类型和数量不用于判断扩展券身份");
+        // 早期活动/商城券漏写 action type，但客户端仍发 CMD430（8251、2660296..2660298、2683675、490008393）。
+        var legacyTemplate = Template with { Id = 2660298, Name = "物品栏扩展券" };
+        var legacy = raw with
+        {
+            TemplateId = legacyTemplate.Id,
+            ScriptPath = "stackable/cash/inven_next_upgradekit.stk",
+            Stackable = raw.Stackable with
+            {
+                TemplateId = legacyTemplate.Id,
+                ScriptPath = "cash/inven_next_upgradekit.stk",
+                HasActionType = false,
+                ActionDeclaration = null,
+                HasActionUsablePlace = false,
+                DeclaredActionUsablePlaces = null,
+                DeclaredNeededMaterials = null
+            },
+            DeclaredFields = ["name", "explain", "grade", "rarity", "usable job", "attach type", "minimum level",
+                "icon", "stackable type", "move wav"]
+        };
+        That(InventoryExpansionDefinition.Parse(legacy, legacyTemplate) is not null,
+            "漏写动作声明的物品栏扩展券仍按资源名称接入 CMD430");
+        That(InventoryExpansionDefinition.Parse(legacy with
+            { DeclaredFields = [.. legacy.DeclaredFields, "daily purchase limit"] }, legacyTemplate) is not null,
+            "限购声明不改变扩展券身份");
+        That(InventoryExpansionDefinition.Parse(legacy, legacyTemplate with { Name = "物品栏扩展券礼盒" }) is null &&
+            InventoryExpansionDefinition.Parse(legacy with
+                { Stackable = legacy.Stackable with { HasActionType = true, ActionDeclaration = new("[upgrade cargo]", []) } },
+                legacyTemplate) is null &&
+            InventoryExpansionDefinition.Parse(legacy, legacyTemplate with { UseForbidden = true }) is null,
+            "礼盒名、其他动作声明和禁用使用都不能借名称放宽");
         That(InventoryExpansionRequests.Read([65, 0]) == 65 && InventoryExpansionRequests.Read([255, 255]) == 65535,
             "430严格读取u16，不将未知付费哨兵当作真实源槽");
         foreach (int length in new[] { 0, 1, 3, 19 })
@@ -129,5 +159,10 @@ internal static class InventoryExpansionTests
     {
         int[] ids = [10151976, 10152158, 10153881, 10154424, 10155824, 10158510, 10160883, 10163533, 10163923, 10164965, 10301463, 10302996, 10303815, 10304281, 10304364, 10305441, 10307289, 10308255, 10309807, 490001777, 490001976, 490002123, 490002829, 490003088, 490003335, 490003555, 490004055, 490004197, 490004741, 490005059, 490005559, 490006550, 490006860, 490007005, 490006980, 490007302, 490007311, 490007801, 490007899, 490008261, 490008530, 490009309, 490009389, 490010423, 490013842, 490700946, 490701116, 490701690, 490703203, 490703683, 490703958, 490704342, 490704516, 490705128];
         That(ids.All(id => items.InventoryExpansion(id) is not null), "匹配PVF的54份背包券均接入明确资源资格");
+        int[] legacyIds = [8251, 2660296, 2660297, 2660298, 2683675, 10005199, 10005249, 10005280, 10005805,
+            10005891, 10006265, 10008054, 490000343, 490000400, 490001466, 490001655, 490002459, 490008393, 490700003];
+        That(legacyIds.All(id => items.InventoryExpansion(id) is not null),
+            "漏写动作声明的活动与商城物品栏扩展券全部接入 CMD430");
+        That(items.InventoryExpansion(10005491) is null, "物品栏扩展券礼盒是开启容器，不能直接扩容");
     }
 }

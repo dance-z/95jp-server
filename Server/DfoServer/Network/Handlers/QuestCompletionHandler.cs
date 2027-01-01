@@ -120,9 +120,11 @@ internal sealed partial class QuestCompletionHandler(QuestCatalog quests, QuestR
         if ((commit.ExperienceReward.Amount != 0 || commit.GainedExperience != 0) &&
             CharacterExperienceNotice.ShouldPublish(commit.PreviousLevel))
         {
-            var state = character.DungeonState ?? throw new InvalidOperationException("已提交任务成长缺少附属owner");
-            var auxiliary = new CharacterGrowthAuxiliaryState(checked((uint)character.Inventory.WinPoints), state.GrowthCapsuleExperience,
-                state.ProficiencyLevel, state.ProficiencyExperience);
+            // 旧库/迁移角色可能整行缺少成长附属owner：按城镇与Player头已有的0投影发送经验通知，
+            // 不在提交成功后抛错中断ACK之后的投影。
+            var state = character.DungeonState;
+            var auxiliary = new CharacterGrowthAuxiliaryState(checked((uint)character.Inventory.WinPoints),
+                state?.GrowthCapsuleExperience ?? 0, state?.ProficiencyLevel ?? 0, state?.ProficiencyExperience ?? 0);
             var display = commit.ExperienceReward.Bonuses?.Display(Math.Min(commit.GainedExperience, commit.ExperienceReward.Amount)) ?? CharacterExperienceDisplay.Ordinary with
             { GrowthContractExperience = GrowthContractPolicy.AppliedBonus(commit.OrdinaryExperience,
                 commit.ContractExperience, Math.Min(commit.GainedExperience, commit.ExperienceReward.Amount)) };

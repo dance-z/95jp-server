@@ -71,16 +71,23 @@ internal static partial class QuestCompletionPublicationTests
                     "缺成长附属状态的C普通0，但真实A延期仍有正额阶段资格");
                 string stored=StageStorageSnapshot(f);
                 Check(await registry.DispatchAsync(context,packet)==CommandResult.Handled,
-                    "普通0阶段正额缺成长附属状态时Handler正常拒绝，不在提交后抛错");
-                ValidateRejection(stream.Frames,19);
-                var rejected=f.Finish(ushort.MaxValue,101);
-                Check(rejected.Outcome==QuestFinishOutcome.Rejected && rejected.Reason=="任务经验缺少现有成长附属状态" &&
-                    rejected.Receipt is null && !stop.IsCancellationRequested,
-                    "阶段正额复用普通成长前提，在规划阶段拒绝并保留原诊断");
-                Check(QuestCompletionRepositoryTests.Same(selected,f.Read()) && QuestCompletionRepositoryTests.Same(selected,f.Session.Selected!) &&
-                    StageStorageSnapshot(f)==stored && f.Receipts==1 &&
-                    f.Repository.LoadQuestStageState(f.Owner,f.Read()).Witnesses.Single().Status==QuestStageStatus.Deferred,
-                    "拒绝后完整角色/Selected/XP/revision/完成位/receipt/witness/claim不变，A延期不消费且无成功ACK或EXP");
+                    "缺成长附属状态时Handler仍按阶段正额提交，不在规划阶段拒绝任务经验");
+                var accepted=f.Read();
+                var missingNotices=stream.Opcodes.ToArray();
+                Check(accepted.Level==13 && accepted.Revision==selected.Revision+1 && accepted.DungeonState is null &&
+                    accepted.ActiveMainQuests.Length==0 && accepted.CompletedQuests.Contains(101),
+                    "阶段成长按缺省0熟练度入账并升级到13，缺附属owner不被补造");
+                Check(f.Receipts==2 && f.Repository.LoadQuestStageState(f.Owner,accepted).Witnesses.Single().Status==QuestStageStatus.Granted,
+                    "成功提交落第二条领奖receipt并把A延期消费为Granted");
+                Check(QuestCompletionRepositoryTests.Same(accepted,f.Session.Selected!) && StageStorageSnapshot(f)!=stored,
+                    "提交后Selected与持久成长一致，receipt与阶段claim真实新增");
+                Check(missingNotices.Contains((ushort)34) && missingNotices.Contains((ushort)37),
+                    "缺附属owner仍先发成功ACK34再发按0投影的NOTI37，不进入拒绝分支");
+                var missingAck=stream.Frames.Single(frame=>frame[0]==1 && BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(1))==34).AsSpan(16).ToArray();
+                var missingExp=stream.Frames.Single(frame=>BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(1))==37).AsSpan(16).ToArray();
+                Check(missingAck[0]==1 && missingExp.Length==91 && missingExp[0]==13 &&
+                    BinaryPrimitives.ReadUInt64LittleEndian(missingExp.AsSpan(1))==accepted.Learning.Experience,
+                    "成功ACK34不带拒绝码，NOTI37投影真实升级后绝对XP");
                 continue;
             }
             if(mode=="sql")
@@ -151,7 +158,29 @@ internal static partial class QuestCompletionPublicationTests
             Check(QuestCompletionRepositoryTests.Same(committed,f.Read()) && f.Receipts==2,"阶段重复请求不二次成长或建receipt");
         }
         await UnknownStageOrdinaryAsync();
+        await MissingLearningAsync();
         Console.WriteLine($"PASS {TestCheck.Count-checks} 阶段Handler独立wire及发布故障恢复断言（非监听）");
+
+        async Task MissingLearningAsync()
+        {
+            // 迁移角色可能连两树成长账本都没有：计划按缺省0经验完成，不伪造SP或等级。
+            using var f=new QuestOrdinaryCompletionTests.Fixture(r.Towns,r.Characters,r.Learning,growth,parameters,r.ItemResources,a,
+                materialCount:0,definitions:[a],active:[new(0,100,0)],
+                configure:candidate=>candidate with {Level=11,InitialLearning=DfoServer.Game.Skills.SkillPointLedger.Synchronize(
+                    0,0,11,candidate.InitialLearning with {Experience=growth.GetLevelStartExperience(11)},r.Learning)});
+            var missing=f.Read() with { Learning=CharacterLearningState.Uninitialized };
+            var prepared=QuestCompletionPlan.Prepare(missing,a,ushort.MaxValue,catalog,parameters,r.ItemResources.Items,
+                r.ItemResources.GoldLimits,r.ItemResources.EpicPieces,growth,DateTimeOffset.UtcNow);
+            Check(prepared.Outcome==QuestCompletionOutcome.Accepted && prepared.Plan is { GrowthPlan:null, Proficiency:null,
+                TotalRequestedExperience:0, TargetLevel:11, UpdatesLearning:false } &&
+                prepared.Plan.ExperienceReward is { Amount:0, GrowthContractExperience:0, Bonuses:null } &&
+                prepared.Plan.TargetLearning.Experience==0 && prepared.Plan.TargetLearning.Trees.Count==0,
+                $"缺两树成长账本时任务按0经验完成规划，不伪造SP、等级或技能树 [outcome={prepared.Outcome} reason={prepared.Reason} "+
+                $"amount={prepared.Plan?.ExperienceReward.Amount} total={prepared.Plan?.TotalRequestedExperience} "+
+                $"growth={prepared.Plan?.GrowthPlan is not null} level={prepared.Plan?.TargetLevel} "+
+                $"updates={prepared.Plan?.UpdatesLearning} exp={prepared.Plan?.TargetLearning.Experience} trees={prepared.Plan?.TargetLearning.Trees.Count}]");
+            await Task.CompletedTask;
+        }
 
         static string StageStorageSnapshot(QuestOrdinaryCompletionTests.Fixture fixture)
         {

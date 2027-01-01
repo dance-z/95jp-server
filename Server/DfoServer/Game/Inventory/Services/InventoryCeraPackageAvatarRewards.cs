@@ -48,11 +48,27 @@ internal static class InventoryCeraPackageAvatarRewards
                 }
                 var avatar = avatars.GetAvatar(row.ItemId);
                 // 礼包 [package data] 没有期限类型索引，使用模板自身期限和孔位，不取 Types[0] 的7天行。
-                if (avatar.PendingRule is not null || !avatar.Abilities.Contains(ability))
+                if (avatar.PendingRule is not null)
                 {
                     reason = "cera_package_avatar_ability_invalid";
                     return false;
                 }
+                // 与CMD160路径一致：无可选属性声明的部位（武器装扮、部分光环）客户端仍带5B哨兵0或255，
+                // 只表示未选择并规范写入0；有属性声明时仍不得用0/255替代显式选择，其他值仍拒绝。
+                if (avatar.RequiresAbilityChoice)
+                {
+                    if (!avatar.Abilities.Contains(ability))
+                    {
+                        reason = "cera_package_avatar_ability_invalid";
+                        return false;
+                    }
+                }
+                else if (ability is not (0 or byte.MaxValue))
+                {
+                    reason = "cera_package_avatar_ability_invalid";
+                    return false;
+                }
+                else ability = 0;
                 int expires = template.Expiration.Resolve(now, shopExpiration, ignoreUsablePeriod);
                 if (expires != 0 && expires <= now.ToUnixTimeSeconds())
                 {
