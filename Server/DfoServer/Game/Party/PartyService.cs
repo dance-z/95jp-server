@@ -35,6 +35,7 @@ internal sealed record PartyNotice(PartyNoticeKind Kind, PartyMember Recipient, 
     internal Func<PartyMember, PublicCharacterSnapshot?>? RoundProfile { get; init; }
     public ImmutableArray<DungeonCardView?> CardEvent { get; init; }
     public PartyRemovalReason RemovalReason { get; init; }
+    internal bool CampReunion { get; init; }
     internal GameSession.StreetArrival? TownReturn { get; init; }
     public PartyInviteDisplay? InviteDisplay { get; init; }
 }
@@ -88,12 +89,16 @@ internal sealed partial class PartyService
         internal ushort Id => Snapshot.Id;
         internal Guid? PreyBattleId => Snapshot.PreyBattleId;
     }
-    ImmutableDictionary<ushort, NativePartyPublication> nativeParties = ImmutableDictionary<ushort, NativePartyPublication>.Empty;
+    sealed record NativeIndex(ImmutableDictionary<ushort, NativePartyPublication> ById,
+        ImmutableDictionary<GameSession, NativePartyPublication> BySession);
+    NativeIndex nativeParties = new(ImmutableDictionary<ushort, NativePartyPublication>.Empty,
+        ImmutableDictionary<GameSession, NativePartyPublication>.Empty);
 
     void StoreNativeParty(PartySnapshot value)
     {
-        nativeParties.TryGetValue(value.Id, out var previous);
-        Volatile.Write(ref nativeParties, nativeParties.SetItem(value.Id, new(value, [.. value.Members])));
+        nativeParties.ById.TryGetValue(value.Id, out var previous);
+        var publication = new NativePartyPublication(value, [.. value.Members]);
+        PublishIndex(value.Id, previous, publication);
         if (previous is not null)
             foreach (var member in previous.Members)
                 if (!value.Members.Any(row => row.Actor == member.Actor) || previous.PreyBattleId != value.PreyBattleId)
@@ -120,8 +125,8 @@ internal sealed partial class PartyService
     void RemoveNativeParty(ushort id)
     {
         if (parties.TryGetValue(id, out var party)) party.TownIdentity.Invalidate();
-        nativeParties.TryGetValue(id, out var previous);
-        Volatile.Write(ref nativeParties, nativeParties.Remove(id));
+        nativeParties.ById.TryGetValue(id, out var previous);
+        PublishIndex(id, previous, null);
         if (previous is not null)
             foreach (var member in previous.Members) member.Actor.Session.InvalidateNativeScenePublication();
         IndexDirectory(id, null);
@@ -130,11 +135,25 @@ internal sealed partial class PartyService
     }
 
     // 写泵只核当前发布身份，不持有队伍 gate；ID 复用和同队改队长均替换快照。
-    internal bool IsPublished(PartySnapshot party) => Volatile.Read(ref nativeParties).TryGetValue(party.Id, out var row) &&
+    internal bool IsPublished(PartySnapshot party) => Volatile.Read(ref nativeParties).ById.TryGetValue(party.Id, out var row) &&
         ReferenceEquals(row.Snapshot, party);
 
-    internal NativePartyPublication? CurrentNative(GameSession session) => Volatile.Read(ref nativeParties).Values
-        .FirstOrDefault(p => p.Members.Any(m => ReferenceEquals(m.Actor.Session, session) && m.IsCurrent()));
+    // 同一 gate 写入的反向索引；回营和攻坚面板只查本团，不逐连接扫描全服小队。
+    void PublishIndex(ushort id, NativePartyPublication? previous, NativePartyPublication? next)
+    {
+        var byId = nativeParties.ById;
+        var index = nativeParties.BySession;
+        if (previous is not null)
+            foreach (var m in previous.Members)
+                if (ReferenceEquals(index.GetValueOrDefault(m.Actor.Session), previous)) index = index.Remove(m.Actor.Session);
+        if (next is not null)
+            foreach (var m in next.Members) index = index.SetItem(m.Actor.Session, next);
+        Volatile.Write(ref nativeParties, new NativeIndex(next is null ? byId.Remove(id) : byId.SetItem(id, next), index));
+    }
+
+    internal NativePartyPublication? CurrentNative(GameSession session) =>
+        Volatile.Read(ref nativeParties).BySession.TryGetValue(session, out var row) &&
+        row.Members.Any(m => ReferenceEquals(m.Actor.Session, session) && m.IsCurrent()) ? row : null;
     readonly GameCacheIndex<(ushort Source, ushort Target), Invitation> invitations;
     void Retire(Invitation invite)
     {
@@ -530,7 +549,11 @@ internal sealed partial class PartyService
             {
                 if (!member.IsCurrent() || !session.CanChangeTownParty) return Reject(19);
                 party = Find(member);
-                if (party is null || !ManualRoster(session, party) || !party.Members.Any(m => ReferenceEquals(m, removed))) return Reject(19);
+                if (party is null || !party.Members.Any(m => ReferenceEquals(m, removed))) return Reject(19);
+                // 42 仅退出 Run。已在同团营地的本人可解除原队籍，不授予踢人或修改图内队友的权限。
+                bool leavingCamp = kickSlot is null && session.ManualPartyScope is { } scope && scope != Guid.Empty &&
+                    party.Members.All(m => m.Actor.Session.NativeStartedRaid?.InstanceId == scope);
+                if (!leavingCamp && !ManualRoster(session, party)) return Reject(19);
                 if (kickSlot is not null && !party.Members.Any(m => m.Slot == party.Leader && ReferenceEquals(m.Actor.Session, session))) return Reject(4);
                 if (session.ManualPartyScope is not null || !leaveWaitingRoom || removed.Actor.Session.Selected?.Position is not { Town: 67 or 124, Area: 2 })
                     return new(0, Remove(party, [removed], kickSlot is not null ? removed : null));
@@ -673,10 +696,21 @@ internal sealed partial class PartyService
             }
             return panel;
         }
+        HashSet<Raids.RaidParty>? formations = null;
         foreach (var notice in notices)
+        {
+            if (!notice.CampReunion && notice.Kind is PartyNoticeKind.Updated or PartyNoticeKind.Removed or PartyNoticeKind.LeaderChanged &&
+                notice.Recipient.Actor.Session.RegroupRaid is { } raid)
+                (formations ??= new(ReferenceEqualityComparer.Instance)).Add(raid);
             if (notice.Recipient.Actor.IsCurrent()) notice.Recipient.Actor.Session.PartyNoticeArrived?.Invoke(
                 notice.Kind is PartyNoticeKind.Updated or PartyNoticeKind.SceneChanged or PartyNoticeKind.LeaderChanged or PartyNoticeKind.FrameChanged
                     ? notice with { RoundProfile = Profile, RoundPanel = Panel } : notice);
+        }
+        // 在原小队发布之后唤醒同团各连接，绝不在两个目录锁之间互调。
+        if (formations is not null)
+            foreach (var raid in formations)
+                foreach (var row in raid.Members)
+                    if (row.Actor.IsCurrent) row.Actor.Session.RaidFormationChanged?.Invoke(row.Actor, raid.Started!.InstanceId);
         if (presenceChanged)
         {
             FlushDirectory();

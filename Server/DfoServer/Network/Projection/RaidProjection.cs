@@ -32,8 +32,48 @@ internal static class RaidProjection
                 () => recipient.Session.CanPublishRaidWaiting(recipient, row.Type, rows));
         }
     }
-    public static (ushort Character, byte[] Name, byte Squad)[] Members(RaidParty party) =>
-        party.Members.OrderBy(m => m.Slot).Select(m => (m.Actor.Character, CharacterName.Encoding.GetBytes(m.Actor.Name), m.Squad)).ToArray();
+    static IReadOnlyDictionary<ushort, byte>? Squads(RaidParty party) =>
+        party is { Started: not null, Guide: false, Type: 0 or 1 }
+            ? party.Members[0].Actor.Session.ReadRaidSquads?.Invoke(party) : null;
+
+    public static (ushort Character, byte[] Name, byte Squad)[] Members(RaidParty party)
+    {
+        var squads = Squads(party);
+        return party.Members.OrderBy(m => m.Slot).Select(m => (m.Actor.Character, CharacterName.Encoding.GetBytes(m.Actor.Name),
+            squads?.GetValueOrDefault(m.Actor.Character) ?? m.Squad)).ToArray();
+    }
+
+    // 02349A20：mode2 原位更新，不调用 591/op3 的开窗分支。泵上只读发布和本次阶段账本。
+    internal static void PostFormation(GameConnectionContext context, RaidActor actor, Guid instance, byte? queryMode = null)
+    {
+        byte[]? sent = null;
+        byte[]? Prepare()
+        {
+            if (actor.Session.RegroupRaid is not { Started: { } start } raid || start.InstanceId != instance ||
+                actor.Session.CurrentRaidBattle(actor) is not { } battle || battle.Instance != instance) return null;
+            var (view, counts) = battle.CurrentRoster();
+            var body = RaidPackets.Information(queryMode ?? 2, raid.Key, raid.TitleBytes, raid.Type, raid.Leader,
+                CharacterName.Encoding.GetBytes(raid.LeaderName), Members(raid), DisplayState(raid, view),
+                checked((byte)view.Phase), clearCounts: counts, recruitRoles: raid.RecruitRoles, profiles: Profiles(raid, view));
+            if (queryMode is null && context.RaidRosterIdentity == (instance, actor.Epoch) &&
+                context.RaidRosterDisplay is { } prior && body.AsSpan().SequenceEqual(prior)) return null;
+            return sent = body;
+        }
+        context.Sender.PostPrepared(1, (ushort)CmdPacketType.REQUEST_RAID_INFO, RecordBudget + 20 * MemberBudget,
+            Prepare, queryMode is null ? "raid_formation" : "raid_information",
+            () => actor.IsCurrent && actor.Session.NativeStartedRaid?.InstanceId == instance,
+            allowShorter: true, written: () =>
+            {
+                // 1361 的部分查询也会覆盖客户端记录或成员表；旧完整基线不再代表实际显示。
+                if (queryMode is 0 or 1)
+                {
+                    context.RaidRosterDisplay = null;
+                    return;
+                }
+                context.RaidRosterIdentity = (instance, actor.Epoch);
+                context.RaidRosterDisplay = sent;
+            });
+    }
     internal static IReadOnlyDictionary<ushort, byte>? PreyPositions(RaidParty party) => party.Type == 3
         ? party.Members.ToDictionary(member => member.Actor.Character, member => member.PreyPosition) : null;
     internal static IReadOnlyDictionary<uint, byte> PreyLeaderPositions(IEnumerable<RaidParty> parties) =>
@@ -121,7 +161,7 @@ internal static class RaidProjection
     {
         var view = CombatSnapshot(party)?.View;
         return RaidPackets.UpdateRecord(party.Key, party.TitleBytes, party.Type, party.Leader,
-            CharacterName.Encoding.GetBytes(party.LeaderName), party.Members.Single(m => m.Actor.Character == party.Leader).Squad,
+            CharacterName.Encoding.GetBytes(party.LeaderName), Squads(party)?.GetValueOrDefault(party.Leader) ?? party.Members.Single(m => m.Actor.Character == party.Leader).Squad,
             DisplayState(party, view, recipient),
             checked((byte)(view?.Phase ?? party.Started?.Phase ?? 0)), CanStart(party, enableLuke), party.Guide, party.RecruitRoles,
             PreyPositions(party)?.GetValueOrDefault(party.Leader) ?? 0, PreyRetryDeadlines(party, view), LeaderProfile(party, view));
@@ -131,7 +171,7 @@ internal static class RaidProjection
     {
         var view = CombatSnapshot(party)?.View;
         return RaidPackets.RaidList(party.Key, party.TitleBytes, party.Type, party.Leader,
-            CharacterName.Encoding.GetBytes(party.LeaderName), party.Members.Single(m => m.Actor.Character == party.Leader).Squad,
+            CharacterName.Encoding.GetBytes(party.LeaderName), Squads(party)?.GetValueOrDefault(party.Leader) ?? party.Members.Single(m => m.Actor.Character == party.Leader).Squad,
             DisplayState(party, view, recipient),
             checked((byte)(view?.Phase ?? party.Started?.Phase ?? 0)), CanStart(party, enableLuke), party.Guide, party.RecruitRoles,
             PreyPositions(party)?.GetValueOrDefault(party.Leader) ?? 0, PreyRetryDeadlines(party, view), LeaderProfile(party, view));

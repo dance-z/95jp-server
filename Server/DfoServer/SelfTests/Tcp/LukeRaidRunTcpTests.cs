@@ -132,11 +132,13 @@ internal static partial class LukeRaidRunTcpTests
         returning.Send(72,[2,2]);
         That(Drain(returning).Any(packet=>packet is {Kind:1,Opcode:72,Body:[1,2,2]}),
             "卢克已提交共享清图允许原生72结果焦点，不要求普通46翻牌");
-        Return(first,returning,resultCommand:true);
-        foreach(var peer in first.Where(peer=>peer!=captain&&peer!=returning))Return(first,peer);
-        Return(first,captain);
-        foreach(var peer in second.Where(peer=>peer!=otherCaptain))Return(second,peer);
-        Return(second,otherCaptain);
+        returning.Send(72, [1, 2]);
+        That(Drain(returning).All(p => p.Opcode is not (72 or 24 or 6)), "卢克清图后队员不能带回");
+        Return(first,captain,resultCommand:true);
+        var witness = second.First(peer => peer != otherCaptain);
+        witness.Send(72, [1, 2]);
+        That(Drain(witness).All(p => p.Opcode is not (72 or 24 or 6)), "卢克未清图队员也不能拆队");
+        Return(second,otherCaptain,resultCommand:true);
         // 正常断线是真实移除，不因42保队策略留下幽灵成员；幸存三人继续用原Run回城。
         Enter(second,otherCaptain,dungeons[1]);Load(second);
         var disconnected=second.Last(peer=>peer!=otherCaptain);disconnected.Dispose();
@@ -159,8 +161,21 @@ internal static partial class LukeRaidRunTcpTests
         Return(survivors,otherCaptain);
         // 原分队现为三人；所有幸存者回Town后仍可新建Run，证明旧断线/旧Run未占住地下城。
         Enter(survivors,otherCaptain,dungeons[1]);Load(survivors);
-        foreach(var peer in survivors.Where(peer=>peer!=otherCaptain))Return(survivors,peer);
-        Return(survivors,otherCaptain);
+        var departing = survivors.First(peer => peer != otherCaptain);
+        Return(survivors, departing);
+        departing.Send(13);
+        var left = AntonTcpProbe.Barrier(departing, "卢克个人返营后退队");
+        That(left.Any(p => p is { Kind: 1, Opcode: 13, Body: [1] }) && left.Any(p => p.Opcode == 9 && p.Body[9] == 3) &&
+            RaidPanelTests.ReadSquads(left.Last(p => p.Opcode == 1361).Body)[departing.Id] == 0, "卢克返营退队不受图内队友阻塞");
+        var remaining = survivors.Where(peer => peer != departing).ToArray();
+        foreach (var peer in remaining)
+        {
+            var update = Drain(peer);
+            var squads = RaidPanelTests.ReadSquads(update.Last(p => p.Opcode == 1361).Body);
+            That(squads[departing.Id] == 0 && remaining.All(p => squads[p.Id] == squads[otherCaptain.Id] && squads[p.Id] > 0) &&
+                !update.Any(p => p.Opcode is 591 or 24), "卢克留图者只更新编队，不退图或打开攻坚窗口");
+        }
+        Return(remaining, otherCaptain, resultCommand: true, slots: remaining.Select(p => (byte)Array.IndexOf(second, p)).ToArray());
         That(fixture.Query("SELECT count(*) FROM characters WHERE town=32 AND area=4") is [[12L]],
             "所有已开团角色最终仍在正式候战位置");
     }
@@ -510,7 +525,7 @@ internal static partial class LukeRaidRunTcpTests
         foreach(var peer in members.SkipLast(1)) Loaded(Drain(peer));
         foreach(var peer in members)Drain(peer);
     }
-    static List<WirePacket> Return(TcpPeer[] members,TcpPeer target,bool phaseResults=false,bool resultCommand=false)
+    static List<WirePacket> Return(TcpPeer[] members,TcpPeer target,bool phaseResults=false,bool resultCommand=false,byte[]? slots=null)
     {
         if(resultCommand)target.Send(72,[1,2]);else target.Send(42);
         var returned=Drain(target,phaseResults);
@@ -524,7 +539,13 @@ internal static partial class LukeRaidRunTcpTests
         That(returned.FindLastIndex(p => p is { Kind: 0, Opcode: 584 }) > town &&
             returned.FindLastIndex(p => p is { Kind: 0, Opcode: 634 }) > town,
             "回城安装24后恢复本人最新参与表和HP，不沿用副本场景已发送缓存");
-        foreach(var peer in members.Where(peer=>peer!=target))returned.AddRange(Drain(peer,phaseResults));
+        if (resultCommand) PartyDungeonTcpTests.AssertRaidReturn(returned, target, 32, 4, members, target, slots: slots);
+        foreach(var peer in members.Where(peer=>peer!=target))
+        {
+            var rows = Drain(peer, phaseResults);
+            if (resultCommand) PartyDungeonTcpTests.AssertRaidReturn(rows, peer, 32, 4, members, target, slots: slots);
+            returned.AddRange(rows);
+        }
         return returned;
     }
     static List<WirePacket> Drain(TcpPeer peer,bool phaseResults=false,Func<byte[]>? expectedBattlePassMissions=null)

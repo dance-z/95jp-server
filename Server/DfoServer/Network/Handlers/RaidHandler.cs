@@ -556,6 +556,13 @@ internal sealed partial class RaidHandler(ServerLog log, RaidCatalog catalog, Ra
         if (context.Session.CaptureRaidRejoinActor(registry) is not { } actor) return CommandResult.Unhandled;
         var party = registry.Find(parsed.Key, actor.Channel);
         bool accepted = party is not null && MatchesType(actor, party.Type);
+        if (accepted && party is { Type: 0 or 1, Guide: false, Started: { } start } &&
+            actor.Session.RegroupRaid?.Started?.InstanceId == start.InstanceId)
+        {
+            // 同团主动查询也在泵上取最新编队，但不得被推送去重吞掉。
+            RaidProjection.PostFormation(context, actor, start.InstanceId, parsed.Mode);
+            return CommandResult.Handled;
+        }
         var combat = accepted ? RaidProjection.CombatSnapshot(party!) : null;
         byte[] body = accepted ? RaidPackets.Information(parsed.Mode, party!.Key, party.TitleBytes, party.Type, party.Leader,
             CharacterName.Encoding.GetBytes(party.LeaderName), RaidProjection.Members(party),

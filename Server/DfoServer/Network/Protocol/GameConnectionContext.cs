@@ -10,7 +10,7 @@ namespace DfoServer.Network.Protocol;
 internal sealed record PartyCardScene(DfoServer.Game.Dungeons.PartyDungeonInstance Instance,
     DfoServer.Game.Dungeons.FormalDungeonReceipt Receipt);
 internal sealed record DungeonSupportScene(DfoServer.Game.Dungeons.FormalDungeonReceipt Receipt, uint Serial);
-internal sealed record PartyRosterPublication(PartyMember[] Members, byte[] Endpoints);
+internal sealed record PartyRosterPublication(PartyMember[] Members, byte[] Endpoints, long SelectionEpoch, long? CampVisit = null);
 
 internal sealed class GameConnectionContext(ConnectionContext connection, AccountOwners.Lease owner, GameSession session, GameConnectionSender sender,
     IGameConnectionActivity? activity = null, ChannelIdentity channel = default,
@@ -29,7 +29,7 @@ internal sealed class GameConnectionContext(ConnectionContext connection, Accoun
     // 本连接当前目录的账号材料显示槽；余额仍只取Selected的钱包，不进入实体库存。
     internal (long Epoch, int[] ItemIds)? ActivityCalendarItems { get; set; }
     internal PartyCardScene? PartyCardScene { get; set; }
-    // 同一成员名册的快照共享 Members，换队长只推进 Revision。收尾端点写出后才记录。
+    // 同一成员名册的快照共享 Members，换队长只推进 Revision。营地完整恢复以最终 153 写成为准。
     internal volatile PartyRosterPublication? WrittenPartyRoster;
     internal Func<PartySnapshot, bool>? PartyPublished { get; set; }
     internal DfoServer.Network.Projection.FiendwarCounterRoom? FiendwarCounterRoom { get; set; }
@@ -84,6 +84,7 @@ internal sealed class GameConnectionContext(ConnectionContext connection, Accoun
         Session.StartedRaid?.InstanceId == instance &&
         PreyBoardingDisplay != (Session.SelectionEpoch, character.Id, instance);
     internal byte[]? RaidRosterDisplay { get; set; }
+    internal (Guid Instance, long Epoch) RaidRosterIdentity { get; set; }
     internal DfoServer.Game.Raids.RaidWeeklyCycle? RaidClearLukeCycle { get; init; }
     internal (long Epoch, byte[] Body)? RaidClearDisplay { get; set; }
     internal byte[]? RaidParticipationBody { get; set; }

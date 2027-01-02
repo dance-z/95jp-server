@@ -550,6 +550,16 @@ internal sealed class DungeonSettlementHandler(ServerLog log, DungeonCatalog dun
 
     async Task<CommandResult> ResultCommandAsync(GameConnectionContext context, Packet request)
     {
+        async Task<CommandResult> ReturnRaidAsync(PartyDungeonInstance instance, bool board)
+        {
+            var notices = parties is null ? [] : instance.ReturnRaidSquad(context.Session, parties, board);
+            log.Write(notices.Length == 0 ? "raid_return_rejected" : "formal_dungeon_return",
+                new { Connection = context.Id, Run = instance.Id, Board = board, Members = notices.Length });
+            if (notices.Length == 0) return CommandResult.Handled;
+            await PartyDungeonProjection.PublishAsync(notices);
+            return CommandResult.Handled;
+        }
+
         context.Session.CancelFiendwarClearAutoReturn();
         if (request.Body.Length != 2 || request.Body[0] is not (1 or 2) || request.Body[1] > 3)
             return CommandResult.Unhandled;
@@ -667,8 +677,10 @@ internal sealed class DungeonSettlementHandler(ServerLog log, DungeonCatalog dun
             if (state == 1 && option == (byte)DungeonResultOption.ReturnTown && context.Session.PartyDungeon is { } boardSquad &&
                 context.Session.CanReturnFromRaidDungeonBoard())
             {
-                // 图内安徒恩战况表「回到城镇」：沿已证42/结算回城的分队退场提交，提交后回ACK72原state/option。
+                // 正式安卢的战况表与结算回城均由 Run 队长带回；其他模式沿原个人退场路径。
                 using var boardPeers = await PartyDungeonProjection.AcquirePeersAsync(context, boardSquad.Members);
+                if (context.Session.HasRaidRunGroup)
+                    return await ReturnRaidAsync(boardSquad, board: true);
                 return await PartyDungeonProjection.DepartAsync(context, partyDungeons, parties,
                     () => context.Reply(CmdPacketType.EPLP_COMMAND, DungeonSettlementPackets.ResultCommand(state, option),
                         "anton_board_return_town"));
@@ -696,6 +708,8 @@ internal sealed class DungeonSettlementHandler(ServerLog log, DungeonCatalog dun
                 return notices.Length > 0 ? CommandResult.Handled : CommandResult.Unhandled;
             }
             if (option != (byte)DungeonResultOption.ReturnTown) return CommandResult.Unhandled;
+            if (context.Session.HasRaidRunGroup)
+                return await ReturnRaidAsync(squad, board: false);
             return await PartyDungeonProjection.DepartAsync(context, partyDungeons, parties,
                 () => context.Reply(CmdPacketType.EPLP_COMMAND, DungeonSettlementPackets.ResultCommand(state, option),
                     "formal_anton_result_return"));

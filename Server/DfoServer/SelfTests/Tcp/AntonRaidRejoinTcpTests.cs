@@ -28,9 +28,12 @@ internal static class AntonRaidRejoinTcpTests
     public static Task RunClientNotifyGapAsync(ServerOptions source, string root, TcpTestResources resources) =>
         RunCaseAsync(source, root, resources, enabled: true, inRun: true, clientNotifyGap: true);
 
-    internal static Task RunAutoAsync(ServerOptions source, string root, TcpTestResources resources) =>
-        RunCaseAsync(source with { PartyRelayEnabled = true, PartyRelayAuto = true, PartyRelayPorts = "auto",
-            PartyRelayAddress = "127.0.0.10" }, root, resources, enabled: true, relay: true);
+    internal static async Task RunAutoAsync(ServerOptions source, string root, TcpTestResources resources)
+    {
+        foreach (string mode in new[] { "Auto", "Off", "On" })
+            await RunCaseAsync(source with { PartyRelayEnabled = mode != "Off", PartyRelayAuto = mode == "Auto", PartyRelayPorts = "auto",
+                PartyRelayAddress = "127.0.0.10" }, Path.Combine(root, mode), resources, enabled: true, relay: true);
+    }
 
     static async Task RunCaseAsync(ServerOptions source, string root, TcpTestResources resources, bool enabled,
         bool inRun = false, bool clientNotifyGap = false, bool relay = false)

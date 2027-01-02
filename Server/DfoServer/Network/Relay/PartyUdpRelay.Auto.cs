@@ -13,11 +13,15 @@ internal sealed partial class PartyUdpRelay
         PartyRelayAutoCache.Pair Pair, Prompt Ticket);
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, ReturnPrompt> returnPrompts = new();
 
+    // 队号及全员连接、成员代次、选角身份由 AutoGroup 的名册绑定；换成员时一并丢弃。
+    internal readonly record struct CampKey(Guid Instance, SemaphoreSlim Commands, long Visit);
     sealed class AutoGroup
     {
         internal readonly List<AutoEdge> Edges = [];
         internal UdpRelayParticipant[] Roster = [];
         internal long Revision, PartyRevision;
+        internal CampKey? Camp;
+        internal bool ReplanPending;
         internal Prompt Ticket = new();
     }
 
@@ -67,7 +71,7 @@ internal sealed partial class PartyUdpRelay
         }
     }
 
-    internal PartyEndpointRow[]? RewriteParty(ushort id, long partyRevision, object recipient, UdpRelayMemberIdentity[] roster, PartyEndpointRow[] rows, out Action? written, out Func<bool>? current)
+    internal PartyEndpointRow[]? RewriteParty(ushort id, long partyRevision, object recipient, UdpRelayMemberIdentity[] roster, PartyEndpointRow[] rows, out Action? written, out Func<bool>? current, CampKey? camp = null)
     {
         lock (gate)
         {
@@ -75,7 +79,7 @@ internal sealed partial class PartyUdpRelay
             current = null;
             return partyModes.GetValueOrDefault(id) switch
             {
-                PartyRelayMode.Auto => RewriteAuto(id, partyRevision, recipient, roster, rows, out written, out current),
+                PartyRelayMode.Auto => RewriteAuto(id, partyRevision, recipient, roster, rows, out written, out current, camp),
                 PartyRelayMode.On => Rewrite(UdpRelayGroup.Party(id), rows, recipient: recipient),
                 _ => rows
             };
@@ -116,6 +120,8 @@ internal sealed partial class PartyUdpRelay
                 group.Roster.Length != roster.Length)
             {
                 group.Revision = ++autoRevision;
+                group.Camp = null;
+                group.ReplanPending = false;
                 // 队友增减会换名册版本，但原队长本次行程的回营提示和场景提示仍共用一次写成凭据。
                 if (!roster.Any(p => returnPrompts.TryGetValue(p.Session, out var pending) &&
                     pending.Party == id && pending.Membership == p.Epoch && pending.Epoch == p.SelectionEpoch &&
@@ -147,7 +153,7 @@ internal sealed partial class PartyUdpRelay
         return PartyRelayAutoCache.Pair.Of(new(a, pa.Address), new(b, pb.Address));
     }
 
-    void PlanAuto(ushort id, AutoGroup group, PartyEndpointRow[] rows)
+    void PlanAuto(ushort id, AutoGroup group, PartyEndpointRow[] rows, bool reconnect)
     {
         var roster = group.Roster;
         autoCache ??= new(clock);
@@ -157,12 +163,20 @@ internal sealed partial class PartyUdpRelay
         {
             var a = roster[i];
             var b = roster[j];
-            if (FindEdge(group, a.Session, b.Session) is not null) continue;
+            // 端点未齐时不能把未发布的边永久定为 L1；双方上报后的首次完整名册再决定。
+            if (!rows.Any(row => row.Actor == a.Actor) || !rows.Any(row => row.Actor == b.Actor)) continue;
+            var prior = FindEdge(group, a.Session, b.Session);
+            if (prior is not null && (!reconnect || prior.Relay)) continue;
             var pair = AutoPair(a, b);
             var edge = new AutoEdge(a, b, pair);
-            if (pair is { } key && autoCache.Contains(key) && rows.Any(row => row.Actor == a.Actor) &&
-                rows.Any(row => row.Actor == b.Actor) && TryPorts(a, b, out int pa, out int pb))
+            if (pair is { } key && autoCache.Contains(key) && TryPorts(a, b, out int pa, out int pb))
             {
+                if (prior is not null)
+                {
+                    RetireAuto(prior);
+                    group.Edges.Remove(prior);
+                    group.Revision = ++autoRevision;
+                }
                 var ab = edge.AB = new(edge, peers[a.Session].Address, pb);
                 var ba = edge.BA = new(edge, peers[b.Session].Address, pa);
                 ab.Reverse = ba;
@@ -170,6 +184,7 @@ internal sealed partial class PartyUdpRelay
                 autoEntries[ab.Entry] = ab;
                 autoEntries[ba.Entry] = ba;
             }
+            else if (prior is not null) continue;
             group.Edges.Add(edge);
             autoPairs[(a.Session, b.Session)] = edge;
             autoPairs[(b.Session, a.Session)] = edge;
@@ -274,7 +289,7 @@ internal sealed partial class PartyUdpRelay
             autoRetired.Remove(row.Key);
     }
 
-    internal PartyEndpointRow[]? RewriteAuto(ushort id, long partyRevision, object recipient, UdpRelayMemberIdentity[] roster, PartyEndpointRow[] rows, out Action? written, out Func<bool>? current)
+    internal PartyEndpointRow[]? RewriteAuto(ushort id, long partyRevision, object recipient, UdpRelayMemberIdentity[] roster, PartyEndpointRow[] rows, out Action? written, out Func<bool>? current, CampKey? camp = null)
     {
         written = null;
         current = null;
@@ -283,6 +298,16 @@ internal sealed partial class PartyUdpRelay
             if (!autoGroups.TryGetValue(id, out var group) || group.PartyRevision != partyRevision || group.Roster.Length != roster.Length ||
                 !group.Roster.All(p => roster.Contains(p.Identity)) ||
                 !group.Roster.Any(p => ReferenceEquals(p.Session, recipient) && p.Current())) return null;
+            // 每组至多一个汇合责任。缺端点保留到下一次上报；离营、换团或小队换代即失效。
+            if (group.Camp != camp)
+            {
+                group.Camp = camp;
+                group.ReplanPending = camp.HasValue;
+            }
+            bool reconnect = group.ReplanPending && rows.Length == roster.Length &&
+                group.Roster.All(p => p.Current() && peers.ContainsKey(p.Session) && rows.Any(r => r.Actor == p.Actor));
+            PlanAuto(id, group, rows, reconnect);
+            if (reconnect) group.ReplanPending = false;
             long revision = group.Revision;
             // 阶段推进可沿用已准入名册。名册修订变化（含换队长）作废整批余帧。
             current = () =>
@@ -290,7 +315,6 @@ internal sealed partial class PartyUdpRelay
                 lock (gate) return autoGroups.GetValueOrDefault(id) == group && group.Revision == revision &&
                     group.PartyRevision == partyRevision && group.Roster.All(p => p.Current());
             };
-            PlanAuto(id, group, rows);
             List<(AutoEdge Edge, bool IsA)> published = [];
             for (int i = 0; i < rows.Length; i++)
             {
@@ -367,6 +391,11 @@ internal sealed partial class PartyUdpRelay
                 }
             };
         }
+    }
+
+    internal (int Groups, int Pairs, int Entries) AutoRouteCounts
+    {
+        get { lock (gate) return (autoGroups.Count, autoPairs.Count, autoEntries.Count); }
     }
 
     internal (long Generation, string Route) AutoRoute(ushort id, object source, object target)

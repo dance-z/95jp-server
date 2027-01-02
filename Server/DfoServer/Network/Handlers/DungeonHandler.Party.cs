@@ -77,6 +77,7 @@ internal sealed partial class DungeonHandler
         var party = soloPrey ? null : context.Session.CurrentParty?.Invoke()
             ?? throw new InvalidOperationException("组队场景缺少当前队伍名册");
         var members = party?.Members ?? noticeMembers;
+        long epoch = context.Session.SelectionEpoch;
         foreach (var member in members.OrderBy(m => ReferenceEquals(m.Actor.Session, context.Session) ? 0 : 1).ThenBy(m => m.Slot))
         {
             if (member.Actor.Session.PublicCharacter(member.Actor.Character.Id) is not { } identity) continue;
@@ -106,7 +107,7 @@ internal sealed partial class DungeonHandler
         // 减员后即使中继已退回原生端点，写泵也必须复核这份名册。
         await context.Sender.SendBatch([
             .. PartyProjection.RosterFrames(endpoints, roster, "party_dungeon_endpoints_before_roster",
-                "party_dungeon_roster", "party_dungeon_endpoints", written, () => context.WrittenPartyRoster = new(members, endpoints),
+                "party_dungeon_roster", "party_dungeon_endpoints", written, () => context.WrittenPartyRoster = new(members, endpoints, epoch),
                 () => PartyProjection.RepairPanel(context, party, stale ? null : panel)),
             new(0, (ushort)NotiPacketType.PARTY_MEMBER_REALTIME_INFO,
                 PartyPackets.Realtime(members.Select(m => (m.Actor.Character.Id, m.Slot)).ToArray()), "party_dungeon_realtime")
@@ -131,7 +132,9 @@ internal sealed partial class DungeonHandler
                 { Connection = context.Id, Character = result.Receipt?.Character.Id, Quests = result.Plan.FiendwarFacts.Select(row => row.Quest).ToArray() });
             return;
         }
-        if (lukeLifecycle is not null && notice.Kind is PartyDungeonNoticeKind.RaidBattleSync or PartyDungeonNoticeKind.Departure &&
+        bool raidReturn = notice.Kind is PartyDungeonNoticeKind.ResultReturn or PartyDungeonNoticeKind.Departure &&
+            context.Session.RegroupRaid is not null;
+        if (lukeLifecycle is not null && (raidReturn || notice.Kind is PartyDungeonNoticeKind.RaidBattleSync or PartyDungeonNoticeKind.Departure) &&
             context.Session.CommitPendingLukePhase(lukeLifecycle))
             log.Write("raid_phase_committed", new { Connection = context.Id, RaidType = context.Session.RaidCombatKind(), Instance = context.Session.RaidCombatView()?.Instance });
         // 全员奖励已在并发投影前提交；此处只取本人的回执，不能在每个接收者重复抽全队奖励。
@@ -140,7 +143,8 @@ internal sealed partial class DungeonHandler
             context.Session.HasAntonRejoinPresentation && context.Session.CanPublishNativeScene(restoring);
         Func<bool> publicationCurrent = notice.Kind == PartyDungeonNoticeKind.AntonRejoinScene
             ? RejoinSceneCurrent : notice.Recipient.Actor.IsCurrent;
-        using var publication = context.Sender.QueuePublication(publicationCurrent);
+        using var publication = context.Sender.QueuePublication(raidReturn
+            ? () => !context.Stop.IsCancellationRequested && publicationCurrent() : publicationCurrent);
         if (notice.Kind is PartyDungeonNoticeKind.EvildomWarStarted or PartyDungeonNoticeKind.EvildomWarUpdated)
         {
             if (notice.WarView is not { } view || !context.Session.CanPublishEvildomWar(view)) return;
@@ -222,6 +226,7 @@ internal sealed partial class DungeonHandler
             if (context.Death is not null) await context.Death.StopAsync();
             await UpdatePreyBoardingPartyAsync(context, notice.Recipient);
             await town.ReturnFromFormalDungeonAsync(context, departure, "party_departure_town");
+            if (raidReturn) parties?.PublishCampReturn(notice);
             log.Write("formal_dungeon_return", new { Connection = context.Id, Reason = "party_departure",
                 departure.Character.Id, departure.Character.Position });
             return;
@@ -251,10 +256,12 @@ internal sealed partial class DungeonHandler
         }
         if (notice.Kind == PartyDungeonNoticeKind.ResultReturn && notice.Travel is { } travel)
         {
+            if (raidReturn && context.Death is not null) await context.Death.StopAsync();
             await UpdatePreyBoardingPartyAsync(context, notice.Recipient);
             await context.Reply(CmdPacketType.EPLP_COMMAND, DungeonSettlementPackets.ResultCommand(1, (byte)DungeonResultOption.ReturnTown),
                 "party_result_return", () => context.Session.CanPublishTravel(travel));
             await town.ReturnFromFormalDungeonAsync(context, travel, "party_result_town");
+            if (raidReturn) parties?.PublishCampReturn(notice);
             return;
         }
         if (notice.Kind is PartyDungeonNoticeKind.RaidSelection or PartyDungeonNoticeKind.Selection or PartyDungeonNoticeKind.ResultSelection && notice.Selection is { } selection)

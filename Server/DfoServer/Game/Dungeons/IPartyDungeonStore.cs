@@ -30,7 +30,7 @@ internal sealed record PartyDungeonExitReservation(AccountOwners.Lease Owner, Ch
     public bool Changed => Position != Expected.Position || ReturnPosition is { } back && back != Expected.Return || Inventory is not null || Hope is not null;
 }
 internal sealed record PartyHopeExit(OperationHopeCatalog Catalog, ActiveMainQuest Acceptance);
-internal enum PartyDungeonExitKind { SelectionReturn, ResultReturn, ResultSelection, HellSelection, EvildomWarRetreat, FiendwarKeyRecovery, FiendwarDefeat }
+internal enum PartyDungeonExitKind { SelectionReturn, ResultReturn, ResultSelection, HellSelection, EvildomWarRetreat, FiendwarKeyRecovery, FiendwarDefeat, RaidBoardReturn }
 
 // 全员入场费用和尝试号必须在同一事务提交，不能由协调器依次调用单人提交。
 internal interface IPartyDungeonStore

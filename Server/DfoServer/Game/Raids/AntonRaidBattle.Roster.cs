@@ -11,6 +11,12 @@ internal sealed partial class AntonRaidBattle
             .ToDictionary(row => row.Key.Character, row => (byte)Math.Clamp(row.Value, 0, byte.MaxValue)) : null;
     }
 
+    // 1361 请求与小队编队通知在写出时一次取得同一阶段和计数，避免两次读取间推进阶段。
+    internal (AntonRaidBattleView View, IReadOnlyDictionary<ushort, byte> Clears) CurrentRoster()
+    {
+        lock (gate) return (current, RosterClears()!);
+    }
+
     void RecordRosterClear(int phase, ushort character)
     {
         var key = (phase, character);

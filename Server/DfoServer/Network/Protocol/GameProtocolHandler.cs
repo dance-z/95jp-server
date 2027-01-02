@@ -365,7 +365,12 @@ internal sealed class GameProtocolHandler(ServerOptions options, LoginHandler lo
             PartyPackets.Failure(133, 10), "raid_peer_refused", () => actor.IsCurrent);
         session.HasMultiplePartyMembers = () => parties?.HasMultipleMembers(session) == true;
         session.CurrentParty = () => parties?.Current(session);
-        if (parties is not null) context.PartyPublished = parties.IsPublished;
+        if (parties is not null)
+        {
+            context.PartyPublished = parties.IsPublished;
+            session.ReadRaidSquads = parties.DisplaySquads;
+            session.RaidFormationChanged = (actor, instance) => RaidProjection.PostFormation(context, actor, instance);
+        }
         session.SkillVariantChanged = (source, guard) => SkillProjection.VariantChanged(context, source, guard);
         session.GuildHallWaitDeadlineArrived = notice => sender.Post(0, (ushort)NotiPacketType.GUILD_AGIT_WAIT_CONTRIB_INFO,
             GuildPackets.HallWaitDeadline(notice.DeadlineUnix), "guild_hall_wait_deadline",

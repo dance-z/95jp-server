@@ -211,13 +211,28 @@ internal static partial class AntonRaidGapTcpTests
             var left = AntonTcpProbe.Barrier(member, "退出原第二分队");
             Bytes(left.Single(p => p is { Kind: 1, Opcode: 13 }).Body, [1], "退出原第二分队");
             That(left.Any(p => p is { Kind: 0, Opcode: 9 }), "退队同步原队移除");
+            CheckFormation(left, 0);
             member.Send(10, Build(w => { w.Write(leader.Id); w.Write((byte)0); w.Write(0u); w.Write(new byte[6]); }));
             Bytes(AntonTcpProbe.Barrier(member, "跨原分队申请").Single(p => p is { Kind: 1, Opcode: 10 }).Body, [1], "跨原分队申请");
             That(AntonTcpProbe.Barrier(leader, "收到申请").Any(p => p is { Kind: 0, Opcode: 7 }), "第一分队确认申请");
             leader.Send(11, Build(w => { w.Write(member.Id); w.Write((byte)0); w.Write(0u); }));
             var joined = AntonTcpProbe.Barrier(leader, "混编队长");
             Bytes(joined.Single(p => p is { Kind: 1, Opcode: 11 }).Body, Build(w => { w.Write((byte)1); w.Write(member.Id); w.Write((byte)0); }), "接受混编");
-            That(AntonTcpProbe.Barrier(member, "混编队员").Any(p => p is { Kind: 0, Opcode: 9 }), "混编同步名册");
+            var joinedMember = AntonTcpProbe.Barrier(member, "混编队员");
+            That(joinedMember.Any(p => p is { Kind: 0, Opcode: 9 }), "混编同步名册");
+            CheckFormation(joined, 1);
+            CheckFormation(joinedMember, 1);
+            leader.Send(1361, Build(w => { w.Write((byte)2); w.Write(raidKey); }));
+            CheckFormation(AntonTcpProbe.Barrier(leader, "混编后主动查询"), 1);
+
+            void CheckFormation(List<WirePacket> frames, byte squad)
+            {
+                var body = frames.Last(p => p is { Kind: 1, Opcode: 1361, Body: [1, 2, ..] }).Body;
+                var groups = RaidPanelTests.ReadSquads(body);
+                That(groups[leader.Id] == 1 && groups[member.Id] == squad && U32(body, 2) == raidKey &&
+                    RaidPanelTests.ReadRecordState(body, 6).State == 2 && frames.All(p => p.Opcode is not (591 or 583 or 587 or 594)),
+                    "仅刷新原战斗名册，不重开窗口、重置阶段或重播符号");
+            }
         }
         AntonTcpProbe.RejectClosed(leader, member, 216);
         AntonTcpProbe.RejectClosed(leader, member, 999);
@@ -237,7 +252,7 @@ internal static partial class AntonRaidGapTcpTests
         AntonTcpProbe.Note(memberReport, memberOpened);
         for (int clear = 0; clear < 4; clear++)
         {
-            AntonTcpProbe.EnterSquad(leader, member, catalog, 210, leaderReport, memberReport, leave: clear >= 2,
+            AntonTcpProbe.EnterSquad(leader, member, catalog, 210, leaderReport, memberReport, leave: clear >= 3,
                 loaded: clear == 0 ? () => AssertHpProjection(leader, member) : null, sendPlayResult: true);
             leader.Send(1361, Build(writer => { writer.Write((byte)1); writer.Write(raidKey); }));
             var panel = AntonTcpProbe.Barrier(leader, "双人清图后的个人计数");
@@ -251,8 +266,20 @@ internal static partial class AntonRaidGapTcpTests
                 RetryAndAbandon([leader, member], leader, 210);
                 continue;
             }
+            if (clear == 2)
+            {
+                member.Send(72, [1, 2]);
+                That(!AntonTcpProbe.Barrier(member, "队员无权整队回营").Any(p => p.Opcode is 72 or 24 or 6), "不拆半队");
+                leader.Send(72, [1, 2]);
+                foreach (var peer in new[] { leader, member })
+                {
+                    var group = AntonTcpProbe.Barrier(peer, "安徒恩结算整队带回");
+                    PartyDungeonTcpTests.AssertRaidReturn(group, peer, 19, 2, [leader, member], leader);
+                }
+                continue;
+            }
             if (clear != 0) continue;
-            member.Send(72, [1, 2]); AntonTcpProbe.Barrier(member, "一人先退出原Run");
+            member.Send(42); AntonTcpProbe.Barrier(member, "一人先退出原Run");
             AntonTcpProbe.Barrier(leader, "同步先退出成员");
             leader.Send(72, [1, 1]);
             var incomplete = AntonTcpProbe.Barrier(leader, "86不完整原名单降为回城");

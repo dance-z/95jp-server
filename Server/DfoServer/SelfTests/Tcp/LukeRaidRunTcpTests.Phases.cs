@@ -23,7 +23,6 @@ internal static partial class LukeRaidRunTcpTests
                         passiveTarget:energy==5063?64062:64060);
                     That(fixture.Query("SELECT count(*) FROM character_dungeon_scene_clear_receipts WHERE dungeon_id=$p0 AND quest_id=0",energy)
                         is [[4L]],"能源图队长及三名队员逐人保存真实无任务场景清图，不依赖普通46");
-                    foreach(var peer in members.Where(peer=>peer!=captain))Return(members,peer,true,resultCommand:true);
                     Return(members,captain,true,resultCommand:true);
                 }
             int dungeon=phase==0?5054:5311;

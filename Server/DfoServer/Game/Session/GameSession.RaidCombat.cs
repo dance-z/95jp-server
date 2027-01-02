@@ -206,7 +206,7 @@ internal sealed partial class GameSession
 
     // 团本单图没有普通46结算；卢克与安徒恩均从原Run的已提交清图事实进入返回菜单。
     // 战况表在图内提交C2S72 `01 02`（回到城镇）：只允许当前正式团本单图仍在Dungeon阶段且无待提交死亡/结算/地面操作，
-    // 复用42同一分队退场事务；不扣DGN HP、不产生ClearFact，也不代表`01 01`（进入地下城）已实现。
+    // 正式安卢由队长提交整队退场；不扣DGN HP、不产生ClearFact，也不代表`01 01`（进入地下城）已实现。
     internal bool CanReturnFromRaidDungeonBoard() => owner.Execute(() =>
         Ready && Phase == SessionPhase.Dungeon && raidCombat is { Actor.IsCurrent: true, Battle.Kind: RaidKind.Anton or RaidKind.Luke or RaidKind.Prey or RaidKind.Fiendwar } raid &&
         formalDungeon is { Entry.RaidEntry: not null } dungeon &&

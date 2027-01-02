@@ -132,11 +132,16 @@ internal static partial class AntonRaidTcpTests
         members[1].Send(13);
         Bytes(ReadUntil(members[1], 1, 13).Body, [1], "候战室13只退普通小队");
         leader.Send(1361, Build(w => { w.Write((byte)1); w.Write(key); }));
-        var afterPartyLeave = ReadUntil(leader, 1, 1361).Body;
-        var frozen = ReadMembers(afterPartyLeave, 6);
-        That(afterPartyLeave[0] == 1 && afterPartyLeave[1] == 1 && U32(afterPartyLeave, 2) == key &&
-            frozen.Length == 20 && frozen.Any(m => m.Character == members[1].Id && m.Squad == 1),
-            "13保留完整攻坚名册与原始分队");
+        var refresh = AntonTcpProbe.Barrier(leader, "二十人退小队后推送与查询");
+        var pushed = refresh.Last(p => p is { Kind: 1, Opcode: 1361, Body: [1, 2, ..] }).Body;
+        var queried = refresh.Single(p => p is { Kind: 1, Opcode: 1361, Body: [1, 1, ..] }).Body;
+        int recordAt = 6;
+        That(U32(pushed, 2) == key && U32(queried, 2) == key && ReadRecord(pushed, ref recordAt, key) == leader.Id &&
+            refresh.All(p => p.Opcode != 591 && p.Opcode != 583), "13不重开攻坚窗口或重发战况符号");
+        var liveRoster = ReadMembers(pushed, recordAt);
+        That(liveRoster.Length == 20 && liveRoster.SequenceEqual(ReadMembers(queried, 6)) &&
+            members.Select((peer, i) => liveRoster.Any(m => m.Character == peer.Id && m.Squad == (i == 1 ? 0 : i / 4 + 1))).All(ok => ok),
+            "1361推送与主动查询一致，退小队者待机，其他十九人的分队不变");
         That(fixture.Snapshot() == committed && fixture.Query("SELECT count(*) FROM characters WHERE town=19 AND area=2") is [[20L]] &&
             fixture.Snapshot("SELECT * FROM character_inventory_items ORDER BY 1,2") == committedInventory,
             "13保留完整攻坚名册、营地位置和原票据");

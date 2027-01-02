@@ -349,6 +349,10 @@ internal static class LukeRaidStartTests
             That(parties.Respond(sessions[0], actors[7].Character, 0, true).Accepted, "卢克跨分队接受");
             That(parties.TransferLeader(sessions[0], 1).Accepted && parties.Current(sessions[7])?.Leader == 1 &&
                 sessions[7].StartedRaid?.InstanceId == instance, "卢克跨原分队申请、退踢、委任不影响攻坚身份");
+            var formation = parties.DisplaySquads(raids.Find(leader)!);
+            That(formation[actors[7].Character] == formation[actors[0].Character] && !formation.ContainsKey(actors[6].Character) &&
+                sessions[7].StartedRaid!.Participants.Single(p => p.Character == actors[7].Character).Squad == 2,
+                "卢克混编换队长后同栏、被踢者待机，原分组不变");
             var stale=actors[3];
             using(var replacement=owners.Acquire(stale.Owner.Account,()=>{}))
             {

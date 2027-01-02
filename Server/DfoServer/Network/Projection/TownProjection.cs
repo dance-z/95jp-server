@@ -826,8 +826,11 @@ internal sealed partial class TownProjection(TownCatalog towns, CharacterStatCom
     {
         bool CanSend() => context.Session.CanPublishTravel(receipt);
         // 已提交返城按FIFO先于后续城镇更新写出；合法位置/属性更新不能使泵内重验旧角色引用而掉线。
-        // 完整回执仍在准入时校验，泵与写后回调继续绑定原owner、选角和城镇阶段。
+        // 演出只属于本次城镇行程。下一次离城后即使已经再次返营，也不能补演旧场景。
+        bool committedCamp = context.Sender.IsPublicationQueued && context.Session.RegroupRaid is not null;
+        long visit = context.Session.TownVisit;
         bool SceneCurrent() => context.Owner.IsCurrent && context.Owner.Generation == receipt.Generation &&
+            (!committedCamp || context.Session.TownVisit == visit) &&
             context.Session.MatchesSelection(receipt.SelectionEpoch, receipt.Character.Id);
         if (CanSend()) GuildDungeonPartyBuffProjection.Post(context, clear: true);
         await context.Notify(NotiPacketType.USER_STATE, TownPackets.ActorState(receipt.Character.Id), "formal_return_town_state", CanSend);
@@ -852,12 +855,22 @@ internal sealed partial class TownProjection(TownCatalog towns, CharacterStatCom
                     RaidCombatProjection.PostState(context, latest, raid.Actor, Current, "raid_return_state");
             }
             var transition = TownPackets.Transition(receipt.Character);
-            bool? queued = context.Owner.Execute<bool?>(() => !CanSend() ? null :
-                context.Sender.TryPost(0, (ushort)NotiPacketType.AREA_USERS, transition,
-                    action, SceneCurrent, afterWritten: SceneWritten));
-            if (queued is null) return;
-            if (queued == false)
-                throw new IOException("Raid return scene queue unavailable");
+            if (committedCamp)
+            {
+                // 与已提交的 72/3 同一 FIFO 和原角色写泵守卫。行程只在准入时核对，
+                // 后续合法的 15 不得吞掉 24；SceneWritten 的演出仍严格核对现场。
+                await context.Sender.Send(0, (ushort)NotiPacketType.AREA_USERS, transition, action,
+                    () => SceneCurrent() && CanSend(), afterWritten: SceneWritten);
+            }
+            else
+            {
+                bool? queued = context.Owner.Execute<bool?>(() => !CanSend() ? null :
+                    context.Sender.TryPost(0, (ushort)NotiPacketType.AREA_USERS, transition,
+                        action, SceneCurrent, afterWritten: SceneWritten));
+                if (queued is null) return;
+                if (queued == false)
+                    throw new IOException("Raid return scene queue unavailable");
+            }
             // 42在排队发布里会跳过Drain，24的写后回调因此落在ACK 1278之后。引导奖励须把601紧跟24入队，探针才能在屏障内看到演出。
             if (raid.Battle.PreyGuide)
             {

@@ -94,6 +94,10 @@ internal static partial class PartyUdpRelayTests
 
         Set();
         Set(a = a with { Epoch = 3 }, b, d);
+        var partial = relay.RewriteAuto(1, 0, a.Session, roster.Select(p => p.Identity).ToArray(),
+            Rows().Where(r => r.Actor != d.Actor).ToArray(), out var incomplete, out _);
+        incomplete?.Invoke();
+        That(partial is { Length: 2 } && partial.All(r => r.Endpoint.Port == 31720), "缺端点不预占失败对的直连决定");
         var forA = Project(a);
         var forD = Project(d);
         ushort aPort = Port(forD, a), dPort = Port(forA, d);

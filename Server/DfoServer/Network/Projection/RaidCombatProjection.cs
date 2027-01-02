@@ -124,7 +124,13 @@ internal static partial class RaidCombatProjection
         context.Owner.Execute(() =>
         {
             if (!current() || context.Session.CaptureRaidRoster(actor) is not { Started: { } started } party ||
-                started.InstanceId != view.Instance || context.Session.CurrentRaidBattle(actor)?.RosterClears(view) is not { } clears) return false;
+                started.InstanceId != view.Instance) return false;
+            if (party is { Type: 0 or 1, Guide: false } && context.Session.ReadRaidSquads is not null)
+            {
+                RaidProjection.PostFormation(context, actor, started.InstanceId);
+                return true;
+            }
+            if (context.Session.CurrentRaidBattle(actor)?.RosterClears(view) is not { } clears) return false;
             // 02349A20的mode2同时替换实时阶段与成员表，不依赖pending、不打开窗口。
             // 591/op3会强制开窗，仅保留给原有建队、编队流程。
             var body = RaidPackets.Information(2, party.Key, party.TitleBytes, party.Type, party.Leader,

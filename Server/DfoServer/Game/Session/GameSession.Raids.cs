@@ -18,6 +18,13 @@ internal sealed partial class GameSession
     public RaidStarted? StartedRaid => raidRegistry?.FindCurrent(this, SelectionEpoch)?.Started;
     internal RaidStarted? NativeStartedRaid => raidRegistry?.FindCurrentNative(this, SelectionEpoch)?.Started;
 
+    // 编队只读已发布团身份；不在小队锁或发送泵内反向申请团目录锁。
+    internal RaidParty? RegroupRaid => raidCombat is { Actor.IsCurrent: true } binding &&
+        raidRegistry?.FindCurrentNative(this, SelectionEpoch) is { Type: 0 or 1, Guide: false, Started: { } start } raid &&
+        binding.Battle.Instance == start.InstanceId ? raid : null;
+    internal Func<RaidParty, IReadOnlyDictionary<ushort, byte>>? ReadRaidSquads { get; set; }
+    internal Action<RaidActor, Guid>? RaidFormationChanged { get; set; }
+
     // 无锁读原团发布。null 是未开战，空 Guid 表示不允许手动编队，非空值只在本团营地有效。
     internal Guid? ManualPartyScope
     {

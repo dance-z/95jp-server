@@ -548,7 +548,6 @@ internal static partial class LukeRaidRunTcpTests
                     }
                     else
                     {
-                        foreach (var peer in members.Where(peer => peer != leader)) updates.AddRange(Return(members, peer, true, resultCommand: true));
                         returned = Return(members, leader, true, resultCommand: true); updates.AddRange(returned);
                     }
                     if(terminal)

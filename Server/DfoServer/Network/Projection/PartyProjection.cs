@@ -23,8 +23,18 @@ internal static class PartyProjection
     internal static byte[] Realtime(PartySnapshot? party) => party is null ? PartyPackets.Realtime([]) :
         PartyPackets.Realtime(party.Members.Select(m => (m.Actor.Character.Id, m.Slot)).ToArray(), Stamina(party));
 
+    // 单人陆续 42、末位断线摘除以及端点迟报均从相同的当前名册判断汇合。
+    // 共享名册任一人仍在图内时不动已有边。全队离城必推进第一成员的行程。
+    static PartyUdpRelay.CampKey? Camp(PartySnapshot party)
+    {
+        var first = party.Members[0].Actor.Session;
+        if (party.Members.Length < 2 || first.RegroupRaid?.Started is not { } raid ||
+            !party.Members.All(m => m.IsCurrent() && m.Actor.Session.ManualPartyScope == raid.InstanceId)) return null;
+        return new(raid.InstanceId, party.Commands, first.TownVisit);
+    }
+
     internal static byte[]? EndpointsFor(GameConnectionContext context, PartySnapshot party,
-        out Action? written, out Func<bool>? current)
+        out Action? written, out Func<bool>? current, PartyUdpRelay.CampKey? camp = null)
     {
         written = null;
         current = null;
@@ -33,7 +43,7 @@ internal static class PartyProjection
                 member.Actor.Session.PeerAccount)).ToArray();
         if (context.PartyRelay is { } relay)
             rows = relay.RewriteParty(party.Id, party.Revision, context.Session, party.Members.Select(m =>
-                new UdpRelayMemberIdentity(m.Actor.Session, m.Actor.Character.Id, m.Actor.Epoch)).ToArray(), rows, out written, out current);
+                new UdpRelayMemberIdentity(m.Actor.Session, m.Actor.Character.Id, m.Actor.Epoch)).ToArray(), rows, out written, out current, camp);
         return rows is null ? null : PartyPackets.Endpoints(rows, Stamina(party));
     }
 
@@ -164,8 +174,8 @@ internal static class PartyProjection
             void EndpointsWritten(byte[] body, Action? written)
             {
                 written?.Invoke();
-                if (ReferenceEquals(context.WrittenPartyRoster?.Members, party.Members))
-                    context.WrittenPartyRoster = new(party.Members, body);
+                if (context.WrittenPartyRoster is { } actual && ReferenceEquals(actual.Members, party.Members))
+                    context.WrittenPartyRoster = actual with { Endpoints = body };
             }
             if (notice.Kind == PartyNoticeKind.FrameChanged && notice.Peer is { } changed)
             {
@@ -206,23 +216,51 @@ internal static class PartyProjection
                 PostRelayHint(context, party, Guard);
                 return;
             }
-            if (notice.Kind == PartyNoticeKind.LeaderChanged)
+            long epoch = notice.Recipient.Actor.Epoch;
+            var camp = notice.Kind is PartyNoticeKind.Updated or PartyNoticeKind.LeaderChanged or PartyNoticeKind.Endpoints
+                ? Camp(party) : null;
+            long? visit = camp.HasValue ? context.Session.TownVisit : null;
+            var published = context.WrittenPartyRoster;
+            bool Complete(PartyRosterPublication? actual) => actual is not null && ReferenceEquals(actual.Members, party.Members) &&
+                actual.SelectionEpoch == epoch && actual.CampVisit == visit;
+            bool complete = Complete(published);
+            // 端点补齐可能替换原 L1 并中止在途批次；121 也可能仅换修订、复用成员数组。
+            // 必须由最新快照接续未完成的本次恢复，不能以旧图内名册或写至第二个 11 作为凭据。
+            if (notice.CampReunion || notice.Kind == PartyNoticeKind.LeaderChanged ||
+                camp.HasValue && (notice.Kind == PartyNoticeKind.Updated || !complete))
             {
-                var leaderEndpoints = EndpointsFor(context, party, out var endpointsWritten, out var endpointsCurrent);
-                var published = context.WrittenPartyRoster;
-                if (published is null || !ReferenceEquals(published.Members, party.Members))
+                if (notice.CampReunion && !camp.HasValue || camp.HasValue && !Guard()) return;
+                var leaderEndpoints = EndpointsFor(context, party, out var endpointsWritten, out var endpointsCurrent, camp);
+                if (notice.Kind != PartyNoticeKind.LeaderChanged || !complete)
                 {
                     if (leaderEndpoints is null) return;
                     List<GameConnectionSender.BatchFrame> frames = [];
                     foreach (var member in party.Members)
+                    {
                         if (Profile(member) is { } identity)
                             frames.Add(new(0, (ushort)NotiPacketType.USERINFO, ActorBody(identity), "party_actor"));
+                        else if (camp.HasValue) return; // 不将缺 Actor 的批次记作已完整恢复。
+                    }
                     frames.AddRange(RosterFrames(leaderEndpoints, Information(), "party_endpoints", "party_info",
-                        "party_endpoints_after_roster", endpointsWritten, () => context.WrittenPartyRoster = new(party.Members, leaderEndpoints), Repair));
+                        "party_endpoints_after_roster", endpointsWritten, rosterWritten: Repair));
                     frames.Add(new(0, (ushort)NotiPacketType.UDP_HOST, PartyPackets.Host(party.Leader), "party_host"));
-                    frames.Add(new(0, (ushort)NotiPacketType.PARTY_MEMBER_REALTIME_INFO, Realtime(party), "party_leader_realtime"));
-                    // 旧批次失效时接管首次发布，队友 Actor 须先于完整名册安装。
-                    context.Sender.PostBatch(frames, Guard, () => RosterCurrent() && (endpointsCurrent?.Invoke() ?? true), recoverExpiredScope: true);
+                    bool Current() => RosterCurrent() && (endpointsCurrent?.Invoke() ?? true) &&
+                        (!camp.HasValue || context.Session.TownVisit == visit && Camp(party) == camp &&
+                            context.PartyPublished?.Invoke(party) != false);
+                    // 迟报可能只追加端点，也可能触发 L2 换代使在途恢复失效。等前批写出后再判定是否接管。
+                    bool endpointRepair = notice.Kind == PartyNoticeKind.Endpoints;
+                    var completed = new PartyRosterPublication(party.Members, leaderEndpoints, epoch, visit);
+                    frames.Add(new(0, (ushort)NotiPacketType.PARTY_MEMBER_REALTIME_INFO, Realtime(party), "party_leader_realtime",
+                        AfterWritten: () =>
+                        {
+                            if (Current()) context.WrittenPartyRoster = completed;
+                        }));
+                    if (endpointRepair)
+                        context.Sender.TryPost(0, (ushort)NotiPacketType.USER_UDP_IP_PORT, leaderEndpoints, "party_endpoints",
+                            () => Current() && Complete(context.WrittenPartyRoster),
+                            afterWritten: () => EndpointsWritten(leaderEndpoints, endpointsWritten));
+                    context.Sender.PostBatch(frames, Guard, () => Current() && (!endpointRepair ||
+                        !Complete(context.WrittenPartyRoster) || ReferenceEquals(context.WrittenPartyRoster, completed)), recoverExpiredScope: true);
                     return;
                 }
                 if (leaderEndpoints is not null)
@@ -239,9 +277,11 @@ internal static class PartyProjection
             if (notice.Kind == PartyNoticeKind.Updated && notice.Recipient.Actor.Session.PartyDungeon is not null)
             {
                 // 副本中离队只更新名册，不能重建幸存者Actor或用城镇虚弱值覆盖战斗血蓝。
+                // 先回营的队长可能仍在名册上。图内只认本 Run 的幸存主机。
+                byte host = context.Session.RegroupRaid is not null && context.Session.PartyDungeon is { } run ? run.Leader : party.Leader;
                 PostRoster(PartyPackets.Members(party.Id, channel.ServerIndex,
-                    checked((byte)channel.Number), members, party.Leader, party.Settings, Panel()), "party_dungeon_members");
-                Post(NotiPacketType.UDP_HOST, PartyPackets.Host(party.Leader), "party_dungeon_members_host");
+                    checked((byte)channel.Number), members, host, party.Settings, Panel()), "party_dungeon_members");
+                Post(NotiPacketType.UDP_HOST, PartyPackets.Host(host), "party_dungeon_members_host");
                 return;
             }
             if (notice.Kind == PartyNoticeKind.Updated)
@@ -257,7 +297,7 @@ internal static class PartyProjection
             Func<bool>? rosterCurrent = null;
             if (notice.Kind is PartyNoticeKind.Updated or PartyNoticeKind.Endpoints)
             {
-                endpoints = EndpointsFor(context, party, out written, out rosterCurrent);
+                endpoints = EndpointsFor(context, party, out written, out rosterCurrent, camp);
                 if (endpoints is null) return;
                 if (notice.Kind == PartyNoticeKind.Endpoints)
                     context.Sender.TryPost(0, (ushort)NotiPacketType.USER_UDP_IP_PORT, endpoints, "party_endpoints",
@@ -270,7 +310,7 @@ internal static class PartyProjection
             var roster = Information(notice.Kind == PartyNoticeKind.Removed);
             if (endpoints is not null)
                 context.Sender.PostBatch(RosterFrames(endpoints, roster, "party_endpoints", "party_info",
-                    "party_endpoints_after_roster", written, () => context.WrittenPartyRoster = new(party.Members, endpoints), Repair),
+                    "party_endpoints_after_roster", written, () => context.WrittenPartyRoster = new(party.Members, endpoints, epoch), Repair),
                     Guard, () => RosterCurrent() && (rosterCurrent?.Invoke() ?? true), recoverExpiredScope: true);
             else if (notice.Kind == PartyNoticeKind.Removed)
                 Post(NotiPacketType.PARTY_INFO, roster, "party_info");

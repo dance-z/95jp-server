@@ -24,7 +24,7 @@ using static DfoServer.Testing.TestCheck;
 namespace DfoServer.Testing;
 
 // 复用正式入口同轮资源和数据库；有界阻塞真实发送泵，独立验证排队后场景失效。
-internal static class AntonRaidRejoinPresentationTests
+internal static partial class AntonRaidRejoinPresentationTests
 {
     static async Task VerifyCampAsync(TcpTestFixture fixture, PartyService parties, GameSession leader,
         RaidActor actor, GameCommandRegistry commands, uint key)
@@ -71,14 +71,24 @@ internal static class AntonRaidRejoinPresentationTests
     {
         var support = SwitchingSupportSkillCatalog.Load(resources.Archive);
         ushort rejoinSkill = support.Skills(0, 1).Min();
-        foreach (string scenario in new[] { "camp", "written", "giveup", "owner", "dead" })
+        foreach (string scenario in new[] { "camp", "written", "giveup", "owner", "dead",
+            "q15", "q121a", "q121b", "q121c", "q121d", "qswap", "qoff", "qclose", "qmode", "qstale", "qlate", "qover", "qdrop" })
         {
             var owners = new AccountOwners();
             var repository = new CharacterRepository(fixture.Database);
             var registry = new RaidRegistry();
             var candidates = new AntonRaidRejoin(true);
             registry.BindRejoin(candidates);
-            var parties = new PartyService(repository);
+            await using var relay = scenario is "qlate" or "qover" or "qdrop" ? new Network.Relay.PartyUdpRelay(
+                IPAddress.Loopback, IPAddress.Parse("127.0.0.10"), new int[4], auto: true) : null;
+            relay?.Start();
+            var parties = new PartyService(repository, inviteAntiEvil: _ => 0, relayRoster: relay is null ? null : (id, revision, members) =>
+                relay.SetPartyRoster(id, members.Select(m =>
+                {
+                    long membership = m.Actor.Session.PartyMembershipVersion;
+                    return new Network.Relay.UdpRelayParticipant(m.Actor.Session, m.Actor.Character.Id, membership,
+                        () => m.IsCurrent() && m.Actor.Session.PartyMembershipVersion == membership, m.Actor.Owner.Account, m.Actor.Epoch);
+                }).ToArray(), revision));
             var entry = new AntonRaidDungeonService(registry, parties, definition.Resources!.EntryCatalog!, true);
             var dungeons = new PartyDungeonService(parties, repository);
             var main = SelfTestCatalogs.Dungeons(resources.Archive);
@@ -90,6 +100,15 @@ internal static class AntonRaidRejoinPresentationTests
                 SelfTestCatalogs.KillExperience(resources.Archive), town, new CharacterLevelProjection(stats),
                 partyDungeons: dungeons, partyStats: stats, parties: parties, antonRaid: entry);
             var commands = new GameCommandRegistry();
+            if (scenario.StartsWith('q'))
+            {
+                new DungeonSelectionHandler(town, log, dungeons: main, partyDungeons: dungeons, antonRaid: entry).Register(commands);
+                new DungeonSettlementHandler(log, main, SelfTestCatalogs.ClearExperience(resources.Archive), resources.Growth,
+                    town, rooms, SelfTestCatalogs.MonsterDrops(resources.Archive), resources.ItemResources.Items, new(stats),
+                    partyDungeons: dungeons, parties: parties, antonRaid: entry).Register(commands);
+                new PlayerInteractionHandler(parties, new(), log, dungeons).Register(commands);
+                new RaidHandler(log, RaidCatalog.Load(resources.Archive), registry, parties: parties, town: town).Register(commands);
+            }
             handler.Register(commands); commands.Seal();
             var leases = new List<AccountOwners.Lease>();
             var sessions = new List<GameSession>();
@@ -132,11 +151,25 @@ internal static class AntonRaidRejoinPresentationTests
                 registry.Create(actors[0], 0, "present", "present"u8.ToArray(), 20, 1);
                 registry.Invite(actors[0], actors[1], 0);
                 That(registry.Respond(actors[1], actors[0].Character, true).Accepted, "重入发送泵夹具按正式邀请入团");
+                if (relay is not null)
+                {
+                    var third = Open(2, true).CaptureRaidActor(registry)!;
+                    registry.Invite(actors[0], third, 0);
+                    That(registry.Respond(third, actors[0].Character, true).Accepted, "三人正式攻坚");
+                    actors = [.. actors, third];
+                }
                 foreach (var actor in actors) registry.Assign(actors[0], actor.Character, 1);
                 var start = new AntonRaidStart(registry, parties, repository, resources.Towns, resources.ItemResources.EpicPieces);
                 That(start.Start(actors[0], registry.Find(actors[0])!, definition with { StartMinimum = 1 }).Receipt is not null,
                     "重入发送泵夹具按正式事务开战");
                 uint key = registry.Find(actors[0])!.Key;
+                if (scenario.StartsWith('q'))
+                {
+                    await VerifyReturnAsync(scenario, owners, actors, parties, handler, commands, key, relay,
+                        () => dungeons.Enter(leader, 210, 2, main, rooms, null, null, null, null));
+                    Console.WriteLine("PASS 安徒恩回营交错 " + scenario);
+                    continue;
+                }
                 if (scenario == "camp")
                 {
                     original.PrepareAntonRejoinDisconnect(); parties.Detach(original); original.End(); leases[1].Dispose();

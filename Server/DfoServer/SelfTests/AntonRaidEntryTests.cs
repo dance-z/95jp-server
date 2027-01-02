@@ -88,6 +88,12 @@ internal static class AntonRaidEntryTests
             parties.Invite(b, a, 0).Accepted && parties.Respond(a, actors[3].Character, 0, true).Accepted,
             "建单人队、修改容量、申请入队");
         That(parties.Leave(cross).Accepted && parties.Invite(a, cross, 1).Accepted, "另一分队成员可收邀");
+        var formation = parties.DisplaySquads(registry.Find(actors[0])!);
+        That(formation[actors[0].Character] == 1 && !formation.ContainsKey(actors[2].Character) &&
+            !formation.ContainsKey(actors[3].Character) && !formation.ContainsKey(actors[7].Character) &&
+            formation.Values.Distinct().Count() == 5 && formation.Values.GroupBy(n => n).All(g => g.Count() <= 4) &&
+            original.Participants.Single(x => x.Character == actors[2].Character).Squad == 1,
+            "五栏已满时第六队和散人均显示待机，原翻牌归属不变");
         var left = service.Select(leader, 210, parties.Current(leader), out _);
         var right = service.Select(a, 210, parties.Current(a), out _);
         That(left.Length == 2 && right.Length == 2 && !parties.Leave(a).Accepted, "同分队拆成两队独立选图，不能在选图时退队");

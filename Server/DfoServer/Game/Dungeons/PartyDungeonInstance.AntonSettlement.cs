@@ -4,6 +4,23 @@ namespace DfoServer.Game.Dungeons;
 
 internal sealed partial class PartyDungeonInstance
 {
+    // 72/1/2 只带当前 Run 幸存者，不把已用 42 回营的人再次结算，也不逐人 Detach。
+    internal PartyDungeonNotice[] ReturnRaidSquad(GameSession leader, Game.Party.PartyService parties, bool board) => TryExecute<PartyDungeonNotice[]>(current =>
+    {
+        if (pendingDeath is not null || pendingScene is not null || current.Length != members.Length ||
+            !current.Any(m => m.Slot == Leader && ReferenceEquals(m.Actor.Session, leader)) ||
+            leader.RegroupRaid is not { } raid || current.Any(m => !ReferenceEquals(m.Actor.Session.RegroupRaid, raid) ||
+                !m.Actor.Session.MatchesRaidReturn(Id, party, m, parties.CurrentNative(m.Actor.Session)?.Snapshot) ||
+                (board ? !m.Actor.Session.CanReturnFromRaidDungeonBoard() : m.Actor.Session.RaidDungeonResultFocus() is null))) return [];
+        var result = PartyDungeonService.Exit(store, current,
+            board ? PartyDungeonExitKind.RaidBoardReturn : PartyDungeonExitKind.ResultReturn);
+        if (result.Length == 0) return [];
+        foreach (var member in current) member.Actor.Session.RemovePartyDungeon(this);
+        SetMembers([]);
+        ClearCards();
+        return result;
+    }, []);
+
     // 团本清图返回：完整名单的选图保留option1；名单不全时降为option2。
     // 95沿现有分队退场事务提交，保留原Battle、阶段资格和未领奖计划。
     internal PartyDungeonNotice[] RaidResultCommand(GameSession leader, byte option) => Execute(current =>

@@ -370,6 +370,10 @@ internal static class LukeRaidRunTransactionTests
                 var beforeReturn=sessions[0].Selected;
                 string persistent=Persistent();
                 Sql($"CREATE TRIGGER fail_luke_return BEFORE UPDATE ON characters WHEN NEW.id={actors[0].Character} BEGIN SELECT RAISE(ABORT,'Luke return rollback'); END");
+                That(instance.ReturnRaidSquad(sessions[1], parties, board: false).Length == 0, "非队长不能开启整队退场事务");
+                Reject<SqliteException>(()=>instance.ReturnRaidSquad(sessions[0], parties, board: false), "整队退场SQL故障不发布成功");
+                That(sessions.All(s => ReferenceEquals(s.PartyDungeon, instance) && s.RaidDungeonResultFocus() is not null) &&
+                    Persistent() == persistent, "整队事务回滚后仍在原战斗、保留清图资格与全部库存");
                 Reject<SqliteException>(()=>service.Depart(sessions[0],preserveSolo:true),"回城SQL失败");
                 That(ReferenceEquals(sessions[0].PartyDungeon,instance)&&parties.IsCurrent(party)&&instance.Members.Length==4&&ReferenceEquals(sessions[0].Selected,beforeReturn)&&
                     Persistent()==persistent&&sessions[0].Selected!.Inventory.ConsumableStates.Length==1,

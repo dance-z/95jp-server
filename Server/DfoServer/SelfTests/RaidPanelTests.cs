@@ -264,7 +264,9 @@ internal static class RaidPanelTests
         return result;
     }
 
-    internal static Dictionary<ushort, byte> ReadClears(byte[] body)
+    internal static Dictionary<ushort, byte> ReadClears(byte[] body) => ReadMembers(body, 17);
+    internal static Dictionary<ushort, byte> ReadSquads(byte[] body) => ReadMembers(body, 9);
+    static Dictionary<ushort, byte> ReadMembers(byte[] body, int field)
     {
         That(body.Length >= 7 && body[0] == 1 && body[1] is 1 or 2, "成员更新使用原生1361成功mode1或mode2");
         var result = new Dictionary<ushort, byte>();
@@ -282,7 +284,7 @@ internal static class RaidPanelTests
         for (int index = 0; index < count; index++)
         {
             int nameLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(body.AsSpan(at + 3)));
-            result.Add(BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(at)), body[at + 17 + nameLength]);
+            result.Add(BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(at)), body[at + field + nameLength]);
             at += 53 + nameLength;
         }
         That(at == body.Length, "成员计数读取完整消费包体，不跨入下一成员或留下尾字节");

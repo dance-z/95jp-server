@@ -19,6 +19,16 @@ internal sealed partial class GameSession
         private set { InvalidateNativeScenePublication(); Volatile.Write(ref partyDungeon, value); }
     }
     Guid? partyDungeonRun;
+    // 已安装的安卢正式准入携带 RunGroup，目录变动时也不能降级为 42 个人退场。
+    internal bool HasRaidRunGroup => owner.Execute(() => formalDungeon?.Entry.RaidEntry?.Group is not null);
+    // 42 后的营地减员可推进 Revision；原队号、命令门与留图者槽位不能变化。
+    internal bool MatchesRaidReturn(Guid run, Game.Party.PartySnapshot original, Game.Party.PartyMember survivor,
+        Game.Party.PartySnapshot? published) => owner.Execute(() =>
+        partyDungeonRun == run && formalDungeon?.Entry.RaidEntry?.Group is { } group &&
+        group.Matches(original) && published is not null && group.Matches(published) &&
+        published.Members.Any(m => m.Slot == survivor.Slot && ReferenceEquals(m.Actor.Session, this) &&
+            ReferenceEquals(m.Actor.Owner, survivor.Actor.Owner) && m.Actor.Epoch == survivor.Actor.Epoch &&
+            m.Actor.Character.Id == survivor.Actor.Character.Id && m.IsCurrent()));
     internal DungeonRunIdentity? CapturePartyMoveOrigin() => owner.Execute(() =>
         formalDungeon is { Entry.IndividualMapMovement: true } dungeon ? dungeon.Run.Snapshot.Identity : null);
     internal Action<byte[], Func<bool>>? PartyEntryFailure { get; set; }
@@ -362,6 +372,7 @@ internal sealed partial class GameSession
         bool canExit = kind switch
         {
             PartyDungeonExitKind.HellSelection => CanBeginClearedHellSelection(0),
+            PartyDungeonExitKind.RaidBoardReturn => RegroupRaid is not null && CanReturnFromRaidDungeonBoard(),
             PartyDungeonExitKind.EvildomWarRetreat => CanRetreatEvildomWar(),
             PartyDungeonExitKind.FiendwarKeyRecovery => CanRecoverFiendwarKeys(dungeon.Run.Scene.Identity.InstanceId),
             PartyDungeonExitKind.FiendwarDefeat => raidCombat?.Battle.CanReturnFiendwarDefeat(raidCombat.Actor, dungeon.Run.Scene.Identity.InstanceId) == true,
@@ -429,7 +440,7 @@ internal sealed partial class GameSession
         }
         return prepared.Kind switch
         {
-            PartyDungeonExitKind.ResultReturn or PartyDungeonExitKind.EvildomWarRetreat or PartyDungeonExitKind.FiendwarKeyRecovery or PartyDungeonExitKind.FiendwarDefeat => new PartyDungeonNotice(PartyDungeonNoticeKind.ResultReturn, member, members,
+            PartyDungeonExitKind.ResultReturn or PartyDungeonExitKind.RaidBoardReturn or PartyDungeonExitKind.EvildomWarRetreat or PartyDungeonExitKind.FiendwarKeyRecovery or PartyDungeonExitKind.FiendwarDefeat => new PartyDungeonNotice(PartyDungeonNoticeKind.ResultReturn, member, members,
                 Travel: new(committed, owner.Generation, SelectionEpoch) { RaidBattleChange = raidChange,
                     ConsumableCooldowns = consumableStates.Cooldowns, ConsumableEffects = consumableStates.Effects, EnterCounts = exitCounts }),
             _ => new PartyDungeonNotice(prepared.Kind == PartyDungeonExitKind.SelectionReturn ? PartyDungeonNoticeKind.SelectionReturn :
